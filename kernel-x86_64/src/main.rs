@@ -3413,10 +3413,29 @@ struct PkgEntry {
     intent: alloc::vec::Vec<u8>,
 }
 
-/// Read the mirror blob from virtio0 LBA 16. None if absent/wiped/corrupt.
+/// Read the mirror blob from LBA 16 of the first device that has it.
+/// Probe order: virtio0 (the QEMU sysroot disk, pkg-test flow), then usb0
+/// (a USB stick dd'd from tools/make-registry-image.py — the metal path;
+/// bare metal has no virtio, and the internal sata0/nvme0 disks are
+/// GPT-partitioned host disks where a raw LBA-16 write would clobber the
+/// partition table). None if absent/wiped/corrupt everywhere.
 #[cfg(feature = "autocompile")]
 fn pkg_read_mirror() -> Option<alloc::vec::Vec<u8>> {
-    let dev = kernel_core::drivers::registry::get_block("virtio0")?;
+    for name in ["virtio0", "usb0"] {
+        let Some(dev) = kernel_core::drivers::registry::get_block(name) else {
+            continue;
+        };
+        if let Some(bytes) = pkg_read_mirror_from(dev) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "autocompile")]
+fn pkg_read_mirror_from(
+    dev: &'static dyn kernel_core::drivers::BlockDevice,
+) -> Option<alloc::vec::Vec<u8>> {
     let mut head = [0u8; 1024];
     dev.read_blocks(PKG_MIRROR_LBA, &mut head).ok()?;
     if &head[..8] != PKG_MIRROR_MAGIC {
@@ -3648,7 +3667,7 @@ pub(crate) fn run_semos_pkg(op: u64, arg: Option<&str>) -> u64 {
             let bytes = match pkg_read_mirror() {
                 Some(b) => b,
                 None => {
-                    println!("semos-pkg: no mirror (virtio0 LBA {} unreadable or wiped)", PKG_MIRROR_LBA);
+                    println!("semos-pkg: no mirror (LBA {} unreadable or wiped on virtio0/usb0)", PKG_MIRROR_LBA);
                     return u64::MAX;
                 }
             };

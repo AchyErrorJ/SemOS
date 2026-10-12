@@ -26,14 +26,21 @@ The roadmap text says `semos install ripgrep`. v1 deliberately narrows that:
 
 ## 1. Mirror and registry format
 
-The mirror lives on the **same virtio-blk disk as the SemFS journal**, in
-the legacy whole-tree snapshot region the journal deliberately skipped: a
-raw, length-prefixed blob at **LBA 16** (journal superblocks start at LBA
-8192 — the regions never overlap). Blob layout:
+The mirror lives on a raw disk image at **LBA 16** (journal superblocks
+start at LBA 8192 on the SemOS disk — the regions never overlap). Blob
+layout:
 
 ```
 [8B magic "SEMREG01"][u64 total payload len][payload bytes][zero pad to 512]
 ```
+
+The kernel probes for it on `virtio0` first (the QEMU sysroot disk,
+pkg-test flow), then on **`usb0`** — a USB stick `dd`'d from
+`tools/make-registry-image.py`, which is the bare-metal path (real
+hardware has no virtio-blk; the internal sata0/nvme0 disks are
+GPT-partitioned host disks, and a raw LBA-16 write there would clobber
+the partition table). `usb0` is registered automatically at boot when a
+Mass Storage device enumerates.
 
 This beats the alternatives on code we don't have to write: no second
 virtio-blk instance (the driver is single-instance static state), no FAT32
