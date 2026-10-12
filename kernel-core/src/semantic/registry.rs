@@ -253,8 +253,16 @@ static GLOBAL_REGISTRY: crate::sync::Mutex<ObjectRegistry> =
 /// Lock the global registry and return the guard. Derefs to
 /// `ObjectRegistry`, so `registry.get(...)` call sites read unchanged.
 /// Never hold the guard across a blocking call or a nested `dispatch()`.
+#[track_caller]
 pub fn global_registry() -> crate::sync::MutexGuard<'static, ObjectRegistry> {
     GLOBAL_REGISTRY.lock()
+}
+
+/// File:line of the call site currently holding the registry lock, if
+/// locked. Wedge forensics — the DEMO 8 repro prints this before probing
+/// so a leaked/contended guard names its owner over serial.
+pub fn global_registry_holder() -> Option<(&'static str, u32)> {
+    GLOBAL_REGISTRY.holder()
 }
 
 /// Initialize the global registry

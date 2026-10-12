@@ -36,12 +36,21 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::panic::Location;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// Yield-on-contention mutual exclusion for kernel singletons. See the
 /// module docs for the design contract.
 pub struct Mutex<T> {
     locked: AtomicBool,
+    /// `Location::caller()` of the in-flight `lock()` acquisition — the
+    /// file:line of whichever call site currently holds the mutex. Written
+    /// on acquisition, read by `holder()` for wedge forensics (DEMO 8
+    /// hunt, 2026-10): a contended `lock()` yields forever, so a stuck
+    /// machine must be able to name the holder without a debugger.
+    holder_file: AtomicUsize,
+    holder_line: AtomicU32,
+    holder_len: AtomicU32,
     data: UnsafeCell<T>,
 }
 
@@ -64,11 +73,15 @@ impl<T> Mutex<T> {
     pub const fn new(data: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
+            holder_file: AtomicUsize::new(0),
+            holder_line: AtomicU32::new(0),
+            holder_len: AtomicU32::new(0),
             data: UnsafeCell::new(data),
         }
     }
 
     /// Acquire the mutex, yielding the timeslice while contended.
+    #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_, T> {
         loop {
             if self
@@ -76,6 +89,10 @@ impl<T> Mutex<T> {
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
+                let loc = Location::caller();
+                self.holder_file.store(loc.file().as_ptr() as usize, Ordering::Relaxed);
+                self.holder_line.store(loc.line(), Ordering::Relaxed);
+                self.holder_len.store(loc.file().len() as u32, Ordering::Relaxed);
                 return MutexGuard { lock: self };
             }
             // Contended. IRQs are off in syscall context, so a bare spin
@@ -83,6 +100,28 @@ impl<T> Mutex<T> {
             core::hint::spin_loop();
             crate::platform::schedule();
         }
+    }
+
+    /// `Location` (file:line) of the call site that currently holds the
+    /// mutex, if it is locked. Forensic aid for wedge hunts — the DEMO 8
+    /// repro prints this before probing so a leaked guard names its owner.
+    pub fn holder(&self) -> Option<(&'static str, u32)> {
+        if !self.locked.load(Ordering::Relaxed) {
+            return None;
+        }
+        let file_ptr = self.holder_file.load(Ordering::Relaxed);
+        if file_ptr == 0 {
+            return Some(("<unknown>", self.holder_line.load(Ordering::Relaxed)));
+        }
+        let len = self.holder_len.load(Ordering::Relaxed) as usize;
+        let file = unsafe {
+            core::str::from_utf8(core::slice::from_raw_parts(file_ptr as *const u8, len))
+                .unwrap_or("<bad utf8>")
+        };
+        // 'static: Location::caller() hands out references to literals that
+        // live for the program; we only read while locked.
+        Some((unsafe { core::mem::transmute::<&str, &'static str>(file) },
+              self.holder_line.load(Ordering::Relaxed)))
     }
 
     /// Acquire without yielding. For call sites that provably cannot yield

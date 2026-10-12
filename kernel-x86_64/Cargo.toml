@@ -60,6 +60,10 @@ uid-test = []
 # (huge write_file JSON, status-beat burst) through the TUI and asserts pane
 # invariants by pixel readback (the on-hardware "streams superimposed" bug).
 tui-stress-test = []
+# `demos-repro-test`: headless repro of the on-hardware report that
+# `selfdev 80` spontaneously chains into the full demo suite, which then
+# wedges at DEMO 8 — types the user's exact command sequence over the TTY.
+demos-repro-test = ["autocompile"]
 # `hub-test`: headless DEMO 98 hub pipeline for QEMU runs — feeder installs
 # the `lights` package (registers its hub intent) and starts the hub; the
 # harness's host shim plays voice gateway (TCP) + lamp (UDP). Implies

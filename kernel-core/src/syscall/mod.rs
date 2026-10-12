@@ -402,7 +402,19 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
 
         // Run the full boot DEMO suite on demand (the `demos` builtin) —
         // blocks in the caller's context, like the agent/edit TUIs above.
-        SYS_DEMOS => crate::platform::get().run_demos(),
+        SYS_DEMOS => {
+            // Console-only (same gate as SYS_SELFDEV): the suite installs
+            // apps, spawns tasks, and touches the framebuffer — an arbitrary
+            // Ring-3 task must never start it. Observed on hardware
+            // (2026-10-06): a stale semos-rustc blob with pre-renumbering
+            // syscall constants fired old numbers that landed on SYS_DEMOS;
+            // the suite self-started mid-compile and wedged at DEMO 8.
+            if !is_vouch_authority() {
+                crate::platform::log("[demos] DENIED: caller is not the interactive console\n");
+                return u64::MAX;
+            }
+            crate::platform::get().run_demos()
+        }
 
         // Run ONE self-dev demo on demand (the `selfdev` builtin). Console-only
         // like SYS_PAIR: demos 83/87/88 install executables into /apps, so the
@@ -3123,6 +3135,12 @@ fn handle_llm_context(suid_pairs_ptr: u64, count: u64, out_ptr: u64) -> u64 {
     // (None-profile) entry is never truncated shorter than the write cap.
     static CONTEXT_SCRATCH: crate::sync::Mutex<[u8; 32768]> =
         crate::sync::Mutex::new([0; 32768]);
+    // Input staging for the per-entry copy-out (below). Sized with the
+    // output window: a passthrough (None-profile) entry is capped by the
+    // write window anyway, so staging never truncates shorter than the
+    // redact could emit.
+    static CONTEXT_INPUT_SCRATCH: crate::sync::Mutex<[u8; 32768]> =
+        crate::sync::Mutex::new([0; 32768]);
 
     // out_ptr == 0 is the size-query form. Any other pointer is a write
     // target: for a Ring-3 caller it must be a user-space address, and the
@@ -3142,10 +3160,11 @@ fn handle_llm_context(suid_pairs_ptr: u64, count: u64, out_ptr: u64) -> u64 {
     };
 
     unsafe {
-        let registry = crate::semantic::registry::global_registry();
         let redactor = crate::llm::context_redact::global_context_redactor();
         let mut scratch_guard = CONTEXT_SCRATCH.lock();
         let scratch = &mut scratch_guard[..];
+        let mut input_guard = CONTEXT_INPUT_SCRATCH.lock();
+        let input_scratch = &mut input_guard[..];
 
         // Redaction decision context for this requester. The policy engine
         // evaluates it per entry (target_suid updated in the loop); with no
@@ -3169,57 +3188,72 @@ fn handle_llm_context(suid_pairs_ptr: u64, count: u64, out_ptr: u64) -> u64 {
             let suid = crate::semantic::SUID::new(suid_high, suid_low);
             redact_context.target_suid = suid;
 
-            if let Some(object) = registry.get(&suid) {
-                let obj_tier = object.tier as u8;
-                // Hard gate: content above the requester's clearance never
-                // flows, and tier-3 (Secret) objects stay excluded entirely.
-                if obj_tier > tier || obj_tier >= 3 {
-                    continue;
+            // Copy the entry content out of the registry under a SHORT
+            // guard. redact_with_context calls back into the policy engine
+            // (create_evaluation_context / PolicyEngine::evaluate), which
+            // locks the registry itself — and that mutex is non-recursive,
+            // so holding it across the redact self-deadlocks the caller
+            // (wedge at DEMO 8: the Ring-3 sem-demo's SYS_LLM_CONTEXT hung
+            // here and every later registry locker wedged behind it;
+            // 2026-10 demos-repro hunt).
+            let staged = {
+                let registry = crate::semantic::registry::global_registry();
+                match registry.get(&suid) {
+                    // Hard gate: content above the requester's clearance
+                    // never flows, and tier-3 (Secret) objects stay
+                    // excluded entirely.
+                    Some(object)
+                        if (object.tier as u8) <= tier && (object.tier as u8) < 3 =>
+                    {
+                        object.content.as_bytes().map(|bytes| {
+                            let len = bytes.len().min(input_scratch.len());
+                            input_scratch[..len].copy_from_slice(&bytes[..len]);
+                            len
+                        })
+                    }
+                    _ => None,
                 }
+            };
+            let Some(staged_len) = staged else { continue };
+            let obj_content_bytes = &input_scratch[..staged_len];
 
-                let obj_content_bytes = match object.content.as_bytes() {
-                    Some(bytes) => bytes,
-                    None => continue, // Skip objects with no content
+            // Policy-driven profile redaction: the context-aware engine
+            // evaluates security policies for (requester, object) and
+            // applies the resulting profile — Standard/Medical/Financial
+            // pattern-scrub, Full (blank) on deny, None passthrough only
+            // for Secret-clearance requesters.
+            let content_len = redactor.redact_with_context(
+                obj_content_bytes,
+                &redact_context,
+                scratch,
+            );
+            let content = &scratch[..content_len];
+
+            let entry_len = content.len();
+            total_size += entry_len + 8; // +8 for length prefix
+
+            // Write to output buffer if provided
+            if do_write && offset + entry_len + 8 <= out_limit {
+                // Write length prefix
+                let len_bytes = (entry_len as u64).to_le_bytes();
+                let len_dst = match out_ptr.checked_add(offset as u64) {
+                    Some(p) => p,
+                    None => return u64::MAX,
                 };
-
-                // Policy-driven profile redaction: the context-aware engine
-                // evaluates security policies for (requester, object) and
-                // applies the resulting profile — Standard/Medical/Financial
-                // pattern-scrub, Full (blank) on deny, None passthrough only
-                // for Secret-clearance requesters.
-                let content_len = redactor.redact_with_context(
-                    obj_content_bytes,
-                    &redact_context,
-                    scratch,
-                );
-                let content = &scratch[..content_len];
-
-                let entry_len = content.len();
-                total_size += entry_len + 8; // +8 for length prefix
-
-                // Write to output buffer if provided
-                if do_write && offset + entry_len + 8 <= out_limit {
-                    // Write length prefix
-                    let len_bytes = (entry_len as u64).to_le_bytes();
-                    let len_dst = match out_ptr.checked_add(offset as u64) {
-                        Some(p) => p,
-                        None => return u64::MAX,
-                    };
-                    if !write_to_caller(len_dst, &len_bytes) {
-                        return u64::MAX;
-                    }
-                    offset += 8;
-
-                    // Write content
-                    let content_dst = match out_ptr.checked_add(offset as u64) {
-                        Some(p) => p,
-                        None => return u64::MAX,
-                    };
-                    if entry_len > 0 && !write_to_caller(content_dst, content) {
-                        return u64::MAX;
-                    }
-                    offset += entry_len;
+                if !write_to_caller(len_dst, &len_bytes) {
+                    return u64::MAX;
                 }
+                offset += 8;
+
+                // Write content
+                let content_dst = match out_ptr.checked_add(offset as u64) {
+                    Some(p) => p,
+                    None => return u64::MAX,
+                };
+                if entry_len > 0 && !write_to_caller(content_dst, content) {
+                    return u64::MAX;
+                }
+                offset += entry_len;
             }
         }
 

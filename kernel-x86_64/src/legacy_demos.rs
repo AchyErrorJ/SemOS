@@ -1241,6 +1241,20 @@ pub(crate) fn security_policy_test() {
             let test_object = SUID::new(0x1000_0000_0000_1234, 0xABCD_EF01_2345_6789);
 
             // Test 1: Admin access (should use default policy since no stored policies)
+            println!("  [DEMO 8] TRACE: probing registry lock");
+            if let Some((file, line)) =
+                kernel_core::semantic::registry::global_registry_holder()
+            {
+                println!("  [DEMO 8] TRACE: registry LOCKED by {}:{} — holder leaked or blocked",
+                    file, line);
+            } else {
+                println!("  [DEMO 8] TRACE: registry free");
+            }
+            {
+                let _probe = kernel_core::semantic::registry::global_registry();
+                println!("  [DEMO 8] TRACE: registry lock acquired+released ok");
+            }
+            println!("  [DEMO 8] TRACE: building admin eval context");
             let admin_context = create_evaluation_context(
                 user_ids::ADMIN,
                 SecurityTier::Public,
@@ -1248,11 +1262,14 @@ pub(crate) fn security_policy_test() {
                 RequestType::DirectAccess,
             );
 
+            println!("  [DEMO 8] TRACE: locking policy engine");
             unsafe {
                 let engine = global_policy_engine();
+                println!("  [DEMO 8] TRACE: engine locked — evaluate(admin)");
                 let result = engine.evaluate(&admin_context);
                 println!("  [DEMO 8] Admin access result: {:?}", result);
             }
+            println!("  [DEMO 8] TRACE: admin evaluate returned");
 
             // Test 2: Regular user access
             let user_context = create_evaluation_context(

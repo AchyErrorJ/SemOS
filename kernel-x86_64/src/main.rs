@@ -1115,6 +1115,17 @@ fn init_loader_task() {
         }
     }
 
+    // `--features demos-repro-test`: headless repro of the on-hardware
+    // "selfdev 80 chained into the full suite, wedged at DEMO 8" report —
+    // types the user's exact command sequence and lets serial show what runs.
+    #[cfg(feature = "demos-repro-test")]
+    {
+        match crate::context::spawn_task("demos-repro-test", demos_repro_test_task) {
+            Some(slot) => println!("[demos-repro-test] feeder task in slot {}", slot),
+            None => println!("[demos-repro-test] could not spawn feeder task"),
+        }
+    }
+
     // `--features interactive`: hand the keyboard to a live sem-sh instead of
     // idling. Returns only if the shell can't be spawned, then we fall through
     // to the halt loop (same as a default build).
@@ -1633,6 +1644,37 @@ fn tui_stress_test_task() {
     println!("  SemOS DEMO 101: agent TUI stream stress (panes under flooding)");
     println!("================================================================");
     crate::demos::agent_tui_stream_demo();
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
+/// `--features demos-repro-test` feeder: replicate the on-hardware sequence
+/// (2026-10-06 report): `selfdev 80` ran, then the FULL demo suite appeared
+/// to start on its own and wedged at DEMO 8 (three lines). Type `selfdev 80`,
+/// wait well past its completion, print a marker so the serial log shows
+/// whether anything runs uninvited, then type `demos` to find the wedge.
+/// Parks forever (feeder tasks must not return — see selfdev80_test_task).
+#[cfg(feature = "demos-repro-test")]
+fn demos_repro_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    // Let the shell spawn and reach its first prompt before typing.
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for &b in b"echo REPRO_ALIVE\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for &b in b"selfdev 80\n" {
+        tty::input_push(b);
+    }
+    println!("[demos-repro-test] typed 'selfdev 80' — watching for uninvited suite output");
+    // DEMO 80 compiles on-device: generous wait, then a marker. If the suite
+    // really self-starts, its banners appear BEFORE this marker.
+    let _ = dispatch(SYS_SLEEP, 62 * 240, 0, 0, 0);
+    println!("[demos-repro-test] MARKER: 240s elapsed — typing 'demos' now");
+    for &b in b"demos\n" {
+        tty::input_push(b);
+    }
     loop {
         let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
     }
