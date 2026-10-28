@@ -235,3 +235,10 @@ journal disk, three-boot protocol, hard kills):
 | DEMO 92 | PASS: host-corrupted record CRC → replay truncated at the record, A intact, appends continue (marker C) |
 | DEMO 80 (coexistence) | PASS: on-device compile reading `/hello.rs` from the replayed namespace; `/tmp/hello.elf` itself journaled |
 | no-journal baseline | boots RAM-only when virtio0 absent (graceful) |
+
+Bare-metal note (2026-10-12): the journal disk probe is now
+`persist_disk()` — virtio0 first, else **usb0** (USB Mass Storage, must
+be 512-byte sectors), with SCSI WRITE(10) added to the MSC driver so the
+log is write-through on the stick. usb0 only qualifies when it carries
+SemOS raw media (SEMREG01 at LBA 16): a FAT stick is user data and the
+journal path never touches it.

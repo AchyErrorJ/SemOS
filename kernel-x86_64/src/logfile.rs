@@ -52,12 +52,36 @@ pub fn run() -> u64 {
             continue;
         };
         if dev.block_size() != 512 {
+            crate::println!("log-flush: {}: skipped (block size {} != 512)", name, dev.block_size());
             continue;
         }
-        let Some(mut fat) = Fat32::mount_labeled(dev, b"SEMOS_LOG  ") else {
-            continue;
+        // Stage-by-stage probe with per-stage diagnostics: the labeled-mount
+        // walk covers superfloppy, MBR, and GPT layouts, and reports which
+        // stage failed — "no SEMOS_LOG partition" used to collapse four
+        // distinct failures and field reports were undebuggable.
+        let mut fat = match Fat32::mount_labeled_diag(dev, b"SEMOS_LOG  ") {
+            Ok(f) => f,
+            Err(kernel_core::fs::fat::MountLabelError::NotFat32) => {
+                crate::println!("log-flush: {}: no FAT32 volume found", name);
+                continue;
+            }
+            Err(kernel_core::fs::fat::MountLabelError::NoLabelEntry) => {
+                crate::println!("log-flush: {}: FAT32 volume has no label entry", name);
+                continue;
+            }
+            Err(kernel_core::fs::fat::MountLabelError::LabelMismatch(l)) => {
+                crate::print!("log-flush: {}: FAT32 label '", name);
+                for &b in &l {
+                    if b != b' ' {
+                        crate::print!("{}", b as char);
+                    }
+                }
+                crate::println!("' != SEMOS_LOG");
+                continue;
+            }
         };
         let Some((cluster, size)) = fat.find_file(b"LOG     TXT", "log.txt") else {
+            crate::println!("log-flush: {}: SEMOS_LOG has no LOG.TXT (run tools/setup-log-partition.sh)", name);
             continue;
         };
         return flush_to(&mut fat, name, cluster, size);

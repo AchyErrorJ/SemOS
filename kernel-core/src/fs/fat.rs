@@ -39,6 +39,17 @@ fn lfn_matches(name: &[u16], len: usize, target_lower: &str) -> bool {
     ti == t.len()
 }
 
+/// Why a labeled FAT32 mount failed, for field diagnostics (log flush
+/// names the stage over serial). See [`Fat32::mount_labeled_diag`].
+pub enum MountLabelError {
+    /// No candidate parsed as a FAT32 volume at all.
+    NotFat32,
+    /// FAT32 volume(s) parsed but none has a volume-label entry.
+    NoLabelEntry,
+    /// Volume label(s) present but none matches; carries the last one seen.
+    LabelMismatch([u8; 11]),
+}
+
 pub struct Fat32<'a> {
     dev: &'a dyn BlockDevice,
     spc: u32,        // sectors per cluster
@@ -265,16 +276,28 @@ impl<'a> Fat32<'a> {
     /// regardless of type GUID (the log partition may carry any type).
     /// Returns the first match, or None.
     pub fn mount_labeled(dev: &'a dyn BlockDevice, want_label: &[u8; 11]) -> Option<Fat32<'a>> {
+        Self::mount_labeled_diag(dev, want_label).ok()
+    }
+
+    /// GPT-walk variant of [`Self::mount_labeled`] that reports WHY no
+    /// labeled volume matched, for field diagnostics. Tries every FAT32
+    /// candidate (superfloppy, MBR partitions, GPT partitions — disks like
+    /// the T540's carry several FAT-capable partitions, e.g. the ESP and
+    /// SEMOS_LOG); Ok on the first label match.
+    pub fn mount_labeled_diag(
+        dev: &'a dyn BlockDevice,
+        want_label: &[u8; 11],
+    ) -> Result<Fat32<'a>, MountLabelError> {
         let mut sec0 = [0u8; SECTOR];
-        dev.read_blocks(0, &mut sec0).ok()?;
+        if dev.read_blocks(0, &mut sec0).is_err() {
+            return Err(MountLabelError::NotFat32);
+        }
         if sec0[510] != 0x55 || sec0[511] != 0xAA {
-            return None;
+            return Err(MountLabelError::NotFat32);
         }
 
         let mut part_lbas: [Option<u64>; 132] = [None; 132];
         let mut n = 0usize;
-
-        // Superfloppy: BPB at LBA 0.
         if &sec0[82..90] == b"FAT32   " {
             part_lbas[n] = Some(0);
             n += 1;
@@ -301,9 +324,9 @@ impl<'a> Fat32<'a> {
             // GPT header at LBA 1; entries are 128 bytes, 4 per sector.
             let mut hdr = [0u8; SECTOR];
             if dev.read_blocks(1, &mut hdr).is_ok() && &hdr[0..8] == b"EFI PART" {
-                let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
-                let count = u32::from_le_bytes(hdr[80..84].try_into().ok()?).min(128);
-                let entsz = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
+                let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+                let count = u32::from_le_bytes(hdr[80..84].try_into().unwrap()).min(128);
+                let entsz = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
                 if entsz == 128 {
                     let mut i = 0u32;
                     while i < count && n < part_lbas.len() {
@@ -311,12 +334,12 @@ impl<'a> Fat32<'a> {
                         let off = (i as usize * entsz) % SECTOR;
                         let mut sec = [0u8; SECTOR];
                         if dev.read_blocks(lba, &mut sec).is_err() {
-                            return None;
+                            return Err(MountLabelError::NotFat32);
                         }
                         let ent = &sec[off..off + entsz];
                         if ent[0..16].iter().any(|&b| b != 0) {
                             part_lbas[n] = Some(u64::from_le_bytes(
-                                ent[32..40].try_into().ok()?,
+                                ent[32..40].try_into().unwrap(),
                             ));
                             n += 1;
                         }
@@ -326,16 +349,29 @@ impl<'a> Fat32<'a> {
             }
         }
 
+        let mut any_fat = false;
+        let mut last_label: Option<[u8; 11]> = None;
         for cand in part_lbas.iter().take(n).flatten() {
             if let Some(mut fat) = Self::from_part(dev, *cand) {
-                if let Some(label) = fat.volume_label() {
-                    if label_eq(&label, want_label) {
-                        return Some(fat);
+                any_fat = true;
+                match fat.volume_label() {
+                    Some(l) => {
+                        if label_eq(&l, want_label) {
+                            return Ok(fat);
+                        }
+                        last_label = Some(l);
                     }
+                    None => {}
                 }
             }
         }
-        None
+        if !any_fat {
+            return Err(MountLabelError::NotFat32);
+        }
+        match last_label {
+            Some(l) => Err(MountLabelError::LabelMismatch(l)),
+            None => Err(MountLabelError::NoLabelEntry),
+        }
     }
 
     /// Read the volume label (the attr 0x08 entry in the root directory).

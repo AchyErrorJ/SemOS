@@ -756,15 +756,19 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     kernel_core::semantic::registry::init_global_registry();
     println!("    Semantic registry: initialized");
     // SemFS journal (docs/semfs-journal-design.md): write-through
-    // durability for the object store. Lives at the 4 MiB mark on
-    // virtio0 (LBA 8192+), past the legacy whole-tree snapshot region
-    // (LBA 0..8192). MUST mount BEFORE Namespace::init() and all seed
+    // durability for the object store. Lives at the 4 MiB mark on the
+    // persistence disk (LBA 8192+, virtio0 in QEMU / SemOS-media usb0 on
+    // bare metal), past the legacy whole-tree snapshot region (LBA
+    // 0..8192). MUST mount BEFORE Namespace::init() and all seed
     // registration: replayed directory entries must never reference
     // RAM-only seed objects (a seed journaled into a directory but never
     // journaled itself dangles after reboot — the DEMO 80 /hello.rs
     // regression). With the journal first, every seed is persisted as it
     // is created, and replayed trees are self-contained.
-    if let Some(dev) = kernel_core::drivers::registry::get_block("virtio0") {
+    if let Some(dev) = persist_disk() {
+        if !sem_media_disk(dev) {
+            println!("    SemFS journal: usb0 is not SemOS media (no SEMREG01) — RAM-only, stick untouched");
+        } else {
         let block_count = dev.block_count();
         const SEMFS_SB_LBA: u64 = 8192; // 4 MiB mark
         if block_count > SEMFS_SB_LBA + 2 {
@@ -782,14 +786,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 kernel_core::semantic::journal::MountOutcome::Unavailable => {
                     println!("    SemFS journal: unavailable — RAM-only this boot");
                     match kernel_core::fs::paths::Namespace::load(dev) {
-                        Ok(n) => println!("    Path namespace: loaded {} bytes from virtio0 (prior-boot snapshot)", n),
-                        Err(_) => println!("    Path namespace: no prior snapshot on virtio0 (fresh disk)"),
+                        Ok(n) => println!("    Path namespace: loaded {} bytes from {} (prior-boot snapshot)", n, dev.name()),
+                        Err(_) => println!("    Path namespace: no prior snapshot on {} (fresh disk)", dev.name()),
                     }
                 }
             }
         } else {
-            println!("    SemFS journal: virtio0 too small ({} sectors) — RAM-only", block_count);
+            println!("    SemFS journal: {} too small ({} sectors) — RAM-only", dev.name(), block_count);
         }
+        }
+    } else {
+        println!("    SemFS journal: no virtio0/usb0 — RAM-only this boot");
     }
 
     // M22a self-rebuild: if the slot record says a trial is armed, decide
@@ -3373,12 +3380,45 @@ pub(crate) fn demo93_greet() {
 // Design: docs/semos-pkg-design.md.
 // ============================================================================
 
-/// Mirror blob location on virtio0: the legacy snapshot region below the
-/// SemFS journal (LBA 8192). [8B magic][u64 len][payload][pad to 512].
-#[cfg(feature = "autocompile")]
+/// Mirror blob location on the persistence disk: the legacy snapshot
+/// region below the SemFS journal (LBA 8192).
+/// [8B magic][u64 len][payload][pad to 512].
 const PKG_MIRROR_LBA: u64 = 16;
-#[cfg(feature = "autocompile")]
 const PKG_MIRROR_MAGIC: &[u8; 8] = b"SEMREG01";
+
+/// Persistence-disk probe shared by the SemFS journal mount and the M22a
+/// rebuild record: virtio0 first (the QEMU sysroot disk), then usb0 (a
+/// USB stick dd'd from tools/make-registry-image.py — the bare-metal
+/// path; usb0 is registered at boot when a Mass Storage device
+/// enumerates). The internal sata0/nvme0 disks stay out on purpose: they
+/// are GPT-partitioned host disks and raw fixed-LBA writes would clobber
+/// the partition table. A candidate must report 512-byte sectors: the
+/// journal/SRBL layouts are fixed-LBA 512-byte records.
+pub(crate) fn persist_disk() -> Option<&'static dyn kernel_core::drivers::BlockDevice> {
+    for name in ["virtio0", "usb0"] {
+        let Some(dev) = kernel_core::drivers::registry::get_block(name) else {
+            continue;
+        };
+        if dev.block_size() != 512 {
+            continue;
+        }
+        return Some(dev);
+    }
+    None
+}
+
+/// True when `dev` is virtio0, or is usb0 carrying SemOS raw media (the
+/// SEMREG01 mirror image at LBA 16). A FAT stick is user data: the journal
+/// path must never probe, format, or write it. The registry tool refuses
+/// blobs reaching LBA 8192, so on SemOS media the journal region is free
+/// to format/mount.
+fn sem_media_disk(dev: &'static dyn kernel_core::drivers::BlockDevice) -> bool {
+    if dev.name() != "usb0" {
+        return true;
+    }
+    let mut head = [0u8; 512];
+    dev.read_blocks(PKG_MIRROR_LBA, &mut head).is_ok() && &head[..8] == PKG_MIRROR_MAGIC
+}
 /// Local registry index clone (full archive copy).
 #[cfg(feature = "autocompile")]
 const PKG_INDEX_PATH: &str = "/var/lib/semos-pkg/registry.sem";

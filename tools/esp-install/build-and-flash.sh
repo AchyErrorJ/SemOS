@@ -177,7 +177,11 @@ fi
 # `ls ... | sudo xargs rm` outside sudo would silently enumerate nothing and
 # deletes zero files. The entire listen-and-delete must run INSIDE one
 # privileged shell so it can see the directory.
-BAK_RETAIN="${BAK_RETAIN:-5}"
+# Default retention is 2, not 5: the kernel is ~104 MB (semos-rustc baked
+# in), so current + N backups cost (N+1) x 104 MB, and the 1 GiB ESP is
+# shared with Pop!_OS (~300-400 MB of its own images). 5 backups + current
+# + Pop!_OS > 1 GiB — observed 2026-10-18: ESP at 100% again.
+BAK_RETAIN="${BAK_RETAIN:-2}"
 sudo sh -c 'ls -1dt "$1"/kernel-x86_64.bak-* 2>/dev/null | tail -n +"$(( $2 + 1 ))" | xargs -r rm -rf' _ "$ESP" "$BAK_RETAIN"
 
 sudo cp -a "$ESP/kernel-x86_64" "$ESP/kernel-x86_64.bak-$TS"

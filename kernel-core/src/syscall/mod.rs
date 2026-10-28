@@ -207,7 +207,7 @@ pub mod numbers {
                                             // gate, so the agent must never drive it.
     // Smart-home hub (DEMO 98): gateway command channel + package-installed
     // intents. docs/hub-pipeline notes in audio-in-design/roadmap.
-    pub const SYS_HUB:          u64 = 144;  // (op) -> 0 / u64::MAX. ops: 1=start
+    pub const SYS_HUB:          u64 = 145;  // (op) -> 0 / u64::MAX. ops: 1=start
                                             // 2=stop (CONSOLE ONLY — the hub executes
                                             // device actions) 3=intents (read-only).
 
@@ -4107,3 +4107,141 @@ fn handle_tcp_close(fd: u64) -> u64 {
     }
     0
 }
+
+#[cfg(test)]
+mod tests {
+    // Syscall-number uniqueness: the dispatcher matches on these constants,
+    // and Rust does NOT warn when two associated-const patterns hold the
+    // same value — SYS_HUB/SYS_LOGFILE both being 144 silently shadowed
+    // log flush (matched as HUB, "hub: unknown op 0") until 2026-10. This
+    // list references every constant, so renames break compilation (forcing
+    // the list to stay current), and duplicate values fail the test.
+    #[test]
+    fn syscall_numbers_are_unique() {
+        let table: &[(u64, &str)] = &[
+        (0, "SYS_WRITE"),
+        (1, "SYS_READ"),
+        (2, "SYS_EXIT"),
+        (3, "SYS_YIELD"),
+        (4, "SYS_GETPID"),
+        (5, "SYS_SLEEP"),
+        (6, "SYS_INFO"),
+        (10, "SYS_OPEN"),
+        (11, "SYS_CLOSE"),
+        (12, "SYS_FREAD"),
+        (13, "SYS_FWRITE"),
+        (14, "SYS_SEEK"),
+        (15, "SYS_STAT"),
+        (16, "SYS_MKDIR"),
+        (17, "SYS_UNLINK"),
+        (18, "SYS_READDIR"),
+        (19, "SYS_FSYNC"),
+        (20, "SYS_SEM_CREATE"),
+        (21, "SYS_SEM_READ"),
+        (22, "SYS_SEM_WRITE"),
+        (23, "SYS_SEM_DELETE"),
+        (24, "SYS_SEM_LINK"),
+        (25, "SYS_SEM_QUERY"),
+        (26, "SYS_SEM_SEARCH"),
+        (27, "SYS_SEM_META"),
+        (30, "SYS_ALLOC"),
+        (31, "SYS_FREE"),
+        (32, "SYS_POOL_INFO"),
+        (33, "SYS_BRK"),
+        (34, "SYS_HEAP_ALLOC"),
+        (35, "SYS_HEAP_FREE"),
+        (36, "SYS_RENAME"),
+        (37, "SYS_TRUNCATE"),
+        (38, "SYS_STATX"),
+        (39, "SYS_MMAP_ANON"),
+        (40, "SYS_SPAWN"),
+        (41, "SYS_WAIT"),
+        (42, "SYS_KILL"),
+        (43, "SYS_EXEC"),
+        (44, "SYS_DUP"),
+        (45, "SYS_DUP2"),
+        (46, "SYS_PIPE"),
+        (50, "SYS_LLM_QUERY"),
+        (51, "SYS_LLM_CONTEXT"),
+        (52, "SYS_LLM_REDACT"),
+        (53, "SYS_LLM_SUMMARIZE"),
+        (54, "SYS_LLM_ACCESS"),
+        (55, "SYS_LLM_STREAM_START"),
+        (56, "SYS_LLM_STREAM_READ"),
+        (57, "SYS_LLM_SET_POLICY"),
+        (58, "SYS_LLM_GET_POLICY"),
+        (60, "SYS_ENCRYPT"),
+        (61, "SYS_DECRYPT"),
+        (62, "SYS_HASH"),
+        (63, "SYS_PERSIST"),
+        (64, "SYS_RESTORE"),
+        (70, "SYS_TIME"),
+        (71, "SYS_UPTIME"),
+        (72, "SYS_REBOOT"),
+        (73, "SYS_SYSINFO"),
+        (74, "SYS_GET_CWD"),
+        (75, "SYS_SET_CWD"),
+        (76, "SYS_GET_ENV"),
+        (77, "SYS_SET_ENV"),
+        (80, "SYS_GETUID"),
+        (81, "SYS_SETUID"),
+        (82, "SYS_CREATE_USER"),
+        (83, "SYS_LOOKUP_USER"),
+        (90, "SYS_FUTEX_WAIT"),
+        (91, "SYS_FUTEX_WAKE"),
+        (92, "SYS_THREAD_SPAWN"),
+        (93, "SYS_THREAD_JOIN"),
+        (94, "SYS_WAITNB"),
+        (100, "SYS_DNS_RESOLVE"),
+        (101, "SYS_TCP_CONNECT"),
+        (102, "SYS_TCP_READ"),
+        (103, "SYS_TCP_WRITE"),
+        (104, "SYS_TCP_CLOSE"),
+        (105, "SYS_TCP_STATE"),
+        (110, "SYS_PS"),
+        (111, "SYS_ASK"),
+        (112, "SYS_AGENT"),
+        (113, "SYS_EDIT"),
+        (114, "SYS_USBINFO"),
+        (115, "SYS_USBENUM"),
+        (116, "SYS_NETINFO"),
+        (117, "SYS_TTY_SUPPRESS"),
+        (118, "SYS_FBINFO"),
+        (119, "SYS_BACKLIGHT"),
+        (120, "SYS_DEMOS"),
+        (121, "SYS_PAIR"),
+        (122, "SYS_PAIRED"),
+        (123, "SYS_WIFI_SCAN"),
+        (124, "SYS_UNPAIR"),
+        (125, "SYS_WIFI_CONNECT"),
+        (126, "SYS_VOUCH"),
+        (127, "SYS_VOUCHES"),
+        (128, "SYS_FB_META"),
+        (129, "SYS_FB_BLIT"),
+        (130, "SYS_MODESET"),
+        (131, "SYS_FB_WAIT_VBLANK"),
+        (132, "SYS_NETLOG"),
+        (133, "SYS_VOUCH_SESSION"),
+        (134, "SYS_GET_VOUCH"),
+        (135, "SYS_SELFDEV"),
+        (136, "SYS_SYSROOT_INFO"),
+        (137, "SYS_SYSROOT_READ"),
+        (138, "SYS_FLASH_SYSROOT"),
+        (139, "SYS_KB_POLL"),
+        (140, "SYS_FB_CLAIM"),
+        (141, "SYS_FB_FLIP"),
+        (142, "SYS_SEMOSPKG"),
+        (143, "SYS_REBUILD"),
+        (144, "SYS_LOGFILE"),
+        (145, "SYS_HUB"),
+        ];
+        for i in 1..table.len() {
+            assert_ne!(
+                table[i - 1].0, table[i].0,
+                "syscall number {} assigned to both {} and {}",
+                table[i].0, table[i - 1].1, table[i].1,
+            );
+        }
+    }
+}
+

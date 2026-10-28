@@ -3,8 +3,9 @@
 //! revert state machine. Auto-revert is the default failure direction;
 //! promotion is the only transition that requires a human.
 //!
-//! Disk layout on virtio0 (all fixed compile-time LBAs — no write-target
-//! arithmetic anywhere, closing threat vector 4):
+//! Disk layout on the persistence disk (virtio0 in QEMU, SemOS-media usb0
+//! on bare metal — `persist_disk()` in main.rs; all fixed compile-time
+//! LBAs — no write-target arithmetic anywhere, closing threat vector 4):
 //!
 //! ```text
 //!   LBA 16              semos-pkg registry mirror (SEMREG01, M43/M44)
@@ -20,7 +21,6 @@
 //! ```
 
 use kernel_core::crypto::sha256::Sha256;
-use kernel_core::drivers::registry;
 use kernel_core::semantic::journal::crc32;
 
 // ---------------------------------------------------------------------------
@@ -134,7 +134,7 @@ impl SlotRecord {
 // ---------------------------------------------------------------------------
 
 fn dev() -> Option<&'static dyn kernel_core::drivers::BlockDevice> {
-    registry::get_block("virtio0")
+    crate::persist_disk()
 }
 
 /// Read both SRBL copies; the valid one with the higher generation wins.
@@ -318,7 +318,7 @@ fn print_status() {
 /// go; record -> STAGED with the hash bound. Streaming, no giant buffers.
 fn do_stage() -> u64 {
     let Some(d) = dev() else {
-        crate::println!("rebuild: stage: no virtio0");
+        crate::println!("rebuild: stage: no persistence disk (virtio0/usb0)");
         return u64::MAX;
     };
     // Drop-zone header.

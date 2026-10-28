@@ -42,11 +42,29 @@ GPT-partitioned host disks, and a raw LBA-16 write there would clobber
 the partition table). `usb0` is registered automatically at boot when a
 Mass Storage device enumerates.
 
-This beats the alternatives on code we don't have to write: no second
-virtio-blk instance (the driver is single-instance static state), no FAT32
-writer on the host, no subdirectory support in the in-kernel FAT reader
-(root-dir single-file only). "Detaching the mirror" for DEMO 90 = the host
-zeroes LBA 0..8192 between boots; the journal above 8192 is untouched.
+The **SemFS journal and the M22a SRBL record use the same probe**
+(`persist_disk()` in kernel-x86_64/src/main.rs): virtio0, else usb0
+(must report 512-byte sectors). USB MSC gained SCSI WRITE(10) so the
+journal is write-through on the stick too — installed packages now
+persist across reboots on bare metal. One deliberate asymmetry: the
+journal mounts on usb0 **only when the stick identifies as SemOS raw
+media** (SEMREG01 at LBA 16); a FAT stick is user data and is never
+probed, formatted, or written. All SRBL writes are already gated behind
+reads that only succeed on SemOS media (SRBL/SRBI magic + CRC). The
+rebuild slot regions (LBA 262144+, 128 MiB each) need a ≥ ~450 MiB
+stick; on the 32 MiB registry image `rebuild stage` degrades gracefully
+(drop-zone read fails, nothing is written).
+
+This beats the alternatives on moving parts we don't have to put in the
+persistence hot path: no second virtio-blk instance (the driver is
+single-instance static state), and no FAT allocation semantics for a log
+that grows without bound — the in-kernel FAT writer (`Fat32::write_at`,
+backing the `SEMOS_LOG` JSONL logger in logfile.rs) can only overwrite a
+pre-allocated file in place, not create or extend one, and the host
+`tools/make-fat-image.py` builds test images rather than serving as a
+runtime allocator. Raw fixed LBAs need none of that. "Detaching the
+mirror" for DEMO 90 = the host zeroes LBA 0..8192 between boots; the
+journal above 8192 is untouched.
 
 The payload IS the whole registry — index and package tarballs in one
 archive, format below.
