@@ -105,6 +105,17 @@ manager is yours; vendored deps are patched + audited.
 - [x] DEMO 90: mirror region host-wiped between boots → `semos install cowsay` resolves from clone+cache only → `[DEMO 90] PASS: offline install from local cache`; bonus beat: boot-1's `motd` re-runs byte-exact after the hard kill (journaled install)
 - Harness: `run-semos-pkg-qemu.sh` (feature `pkg-test`; answers approval gates 'y' over serial). v1.1 candidates: HTTPS fetch via the existing TLS stack, index hash-pinning.
 
+**Bare-metal validation — DONE 2026-10-28 (T540):** M43/M44 + DEMO 89 now run on
+real silicon. The Kingston stick is the SemOS-media disk (SEMREG01 mirror at LBA
+16, SemFS journal at LBA 8192): `semos install cowsay` compiled on-device with
+the disk-staged sysroot (own `SEMOS_SYSROOT` GPT partition, distinct from the
+`SEMOS_LOG` FAT partition), passed the byte-exact selftest, was approved by a
+human **on the TTY** (LSR=0xFF "no UART" fix — a phantom serial byte used to
+instant-deny), installed to `/apps`, and **survives reboots** via journal replay.
+QEMU 3-boot journal test: format → replay → untouched-zeroed-stick, PASS.
+Remaining on this thread is governance work (vouch → prompt/session
+provenance), not more package features.
+
 ---
 
 ## CAPSTONE — Phase 22: SELF-REBUILD `[  ]`

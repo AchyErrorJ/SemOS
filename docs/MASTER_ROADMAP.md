@@ -67,11 +67,11 @@ or "provably secure" (the claim is smallness + auditability + human-gated trust)
 | Area | State |
 |---|---|
 | Core kernel | GDT/TSS, IDT (atomic IRETQ switch — task#40 family closed), paging + real guard pages, APIC, scheduler, TTF framebuffer console, PCI |
-| Storage/FS | VirtIO block + NVMe + AHCI + USB-MSC behind one `BlockDevice` trait, read-only FAT32, sysroot blob, snapshot persistence, path namespace, RTC/wall-clock, FS syscalls |
+| Storage/FS | VirtIO block + NVMe + AHCI + USB-MSC behind one `BlockDevice` trait, read-only FAT32, sysroot blob, snapshot persistence, path namespace, RTC/wall-clock, FS syscalls. **SemFS journal on the USB stick on bare metal (2026-10-28): installs persist across reboots, nothing on the internal disk** |
 | Net + crypto | SHA-256/HMAC/HKDF/X25519/ECDSA-P256/ChaCha20-Poly1305, virtio-net, smoltcp, TcpStream, embedded-tls + SPKI pin, **HTTPS round-trip to api.anthropic.com**, DNS, HTTP chunked |
 | Userland | `semos-std` (opt-level=0 only), **sem-sh** shell (pipes/redirect/$VAR/$PATH/history/scrollback), TTY + ANSI, modal `edit`or, `agent` TUI |
-| Self-extension | hardcoded `/bin` table removed → any namespace ELF runs by name, tier-scoped; tier-0 fence + `SYS_VOUCH`/`SYS_VOUCHES` |
-| USB | xHCI (incl. Intel CSZ=1) + standalone EHCI, hubs (1-tier cascade), HID kbd, mass-storage SCSI, **iPhone ipheth tether** |
+| Self-extension | hardcoded `/bin` table removed → any namespace ELF runs by name, tier-scoped; tier-0 fence + `SYS_VOUCH`/`SYS_VOUCHES`. **semos-pkg on bare metal (2026-10-28): on-device compile → selftest → human approval → `/apps` install, persisted** |
+| USB | xHCI (incl. Intel CSZ=1, **Lynx Point on T540 metal**: port routing, stable resets, command-ring HCRST recovery + port blacklisting, BSR=1 fallback) + standalone EHCI, hubs (1-tier cascade), HID kbd, mass-storage SCSI, **iPhone ipheth tether** |
 | Media | HD Audio (DEMO 63), HID gamepad parser |
 | Self-hosting (M27) | full rustc + Cranelift ported to `no_std`/target; **on-device compile of /hello.rs → ELF → run, end-to-end (2026-06-15)** |
 | ARM | `kernel-aarch64` boots QEMU `virt`: UART→vectors→MMU→GICv2→timer→scheduler running the same kernel-core |
@@ -82,10 +82,36 @@ a later init stage hangs.
 
 ---
 
-## Active / gated / next (2026-06-28)
+## Active / gated / next (2026-10-28)
 
-**Boot drives are back** (the 2026-06-15 dead-drive period is over); the T540p
-boots on metal again. The three live threads:
+**The frontier is the [Governance Thesis](GOVERNANCE_THESIS.md), not more
+self-hosting milestones.** With bare-metal USB + on-device install proven
+(below), the next work is what makes the tier boundary real:
+
+1. **P0 — close the escalation paths** (Critical/High review findings:
+   user-pointer validation at the syscall boundary, TOCTOU, fail-closed
+   redactor, `static mut` under preemption). Nothing else outranks this.
+2. **P0 — tier-enforcement audit** — each tier's authority derivable from code.
+3. **P1 — trial-window hardening, provenance completeness (vouch → prompt/
+   session), kernel-side journaling of agent activity.**
+4. **The adversarial milestone** — an agent *instructed* to escalate, persist,
+   and exfiltrate must fail observably; the journal attributes it; the slot
+   rolls back. The thesis is falsifiable; prove it like DEMO 80.
+
+Behind those, as validation (not new infrastructure): M53/M54 agent-on-metal
+TLS + first real agent session over `e1000e0`; M22b physical chainloader for
+the self-rebuild capstone. Phone phases 16–18 and WiFi stay deferred per the
+thesis (exfiltration paths first, features second).
+
+**Hardware status this week (T540 metal, commits `b8b308c`/`be70214`/`e12f106`):**
+Lynx Point xHCI fully up — all ports route + enable, devices enumerate, a
+poison stick can't kill the bus (HCRST recovery + blacklist). Kingston stick
+= SemOS media: SemFS journal lives on it, `semos install cowsay` compiled
+on-device, selftested, human-approved, installed, and **persisted across
+reboots**. The install approval gate no longer instant-denies on metal
+(phantom 0xFF UART reads now mean "no UART").
+
+The three pre-existing threads, with current state:
 
 ### A. Bare-metal networking - USB dongle/tether active; PCI WiFi paused
 Native Intel 7260 WiFi made real progress (firmware ALIVE, scan, Phase-A join
@@ -105,6 +131,8 @@ On-device rustc compiles + runs a program; module loader keystone landed.
 Remaining: agent tool to drop a compiled ELF at `/apps/<name>` + spawn at tier 0,
 then the "agent adds a `greet` command, works seconds later, kernel never rebuilt"
 demo. [self-extension.md](roadmap/map%20-%20self-extension.md).
+**2026-10-28: `semos install` + SemFS persistence now verified on bare metal
+(cowsay on the T540, approved on the TTY, survives reboots).**
 
 ### C. Phone symbiosis — tether landed, capabilities next
 iPhone enumerated, bulk pipe up. Next: QR pairing trust-bootstrap + companion

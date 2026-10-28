@@ -8,6 +8,32 @@ When you finish a milestone, flip its checkbox in this file and update the [Proj
 
 Phase 8 (network → first remote LLM call) is closed. See [`PHASE_8_ROADMAP.md`](PHASE_8_ROADMAP.md) for that phase's historical detail. The current frontier is Phase 9.
 
+> **2026-10-28 — bare-metal USB + on-device package install work on the T540;
+> the frontier re-points at the Governance Thesis.** Lynx Point xHCI is fully
+> brought up on metal: all USB-2/3 ports route to xHCI (XUSB2PR/USB3PSSEN),
+> ports enable and *stay* enabled (no success-path PORTSC clear-write), and
+> the event-wait backlog cycle is gone (`wait_for_event`). A poison device
+> (the 4 GB stick, whose SET_ADDRESS hard-hangs the xHC) no longer kills the
+> bus: command timeout → CRCR.CA abort attempt → full HCRST re-init with the
+> port blacklisted, plus a BSR=1 + manual-SET_ADDRESS second-chance path.
+> With a Kingston DataTraveler as the SemOS-media stick, the SemFS journal
+> now formats/mounts/replays **on the stick** — `semos install cowsay`
+> compiled on-device (sysroot blob on its own `SEMOS_SYSROOT` partition,
+> separate from the `SEMOS_LOG` FAT partition), passed the byte-exact
+> selftest, was human-approved via TTY (a phantom 0xFF UART read used to
+> deny installs instantly; LSR=0xFF now means "no UART"), installed to
+> `/apps`, and **survives reboots** (`mounted, replayed N record(s)`).
+> This is M43/M44 + DEMO 89 off QEMU and on real silicon, and it unblocks
+> USB networking (ipheth/CDC-ECM over xHCI) as well as the journal.
+> **Next follows [`GOVERNANCE_THESIS.md`](GOVERNANCE_THESIS.md), not more
+> self-hosting milestones:** P0 close the Critical/High review findings
+> (user-pointer validation, TOCTOU, fail-closed redactor, `static mut`
+> under preemption), P0 tier-enforcement audit, then the adversarial
+> milestone (an agent instructed to escalate/persist/exfiltrate must fail
+> observably). M53/M54 (agent-on-metal TLS) stays a hardware-validation
+> nice-to-have behind those. Commits: `b8b308c` (xHCI), `be70214` (serial),
+> `e12f106` (usb0 persistence).
+>
 > **2026-07-21 — native Intel I217-LM Ethernet validated end-to-end on T540p.**
 > The new polled `e1000e0` driver now completes real TX/RX DMA on the on-board
 > `8086:153a` controller at 1 Gb/s full duplex. DHCP acquired

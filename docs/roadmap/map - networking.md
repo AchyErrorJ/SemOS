@@ -37,6 +37,13 @@ calls the Anthropic API over a real wire.
 > Hardware-confirmed: iPhone enumerates → Trust prompt → MAC + carrier 0x04.
 > `ipheth0` NetDevice + smoltcp bring-up landed. **Traffic over the tether not
 > yet validated on hardware** — next move, then M53/M54 go live.
+>
+> **UPDATE 2026-10-28 — xHCI works on Lynx Point now.** The "xHCI never
+> completed a USB-2 port reset" blocker is fixed on the T540 (routing,
+> no-clear-write on enable, event-wait rewrite, HCRST recovery for poison
+> devices). USB-MSC is proven on metal as the SemFS journal stick. The
+> standalone-EHCI transport is therefore no longer the *only* path:
+> ipheth / CDC-ECM can now be validated over xHCI.
 
 ### M50 — USB device-class network driver `[x — ipheth-over-EHCI 2026-06-10; CDC-ECM variant in tree]`
 Recognize a USB network device, enumerate endpoints, expose as a kernel interface.
