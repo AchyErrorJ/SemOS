@@ -98,10 +98,13 @@ pub enum FdEntry {
     Console,
     /// Path-namespace file: a SemanticObject addressed by SUID, with a
     /// read/write cursor. `is_directory` gates SYS_READDIR vs SYS_FREAD.
+    /// `protected` is set when the path was under /apps|/bin at open time:
+    /// overwrites through this fd then require console authority (DEMO 97).
     Path {
         suid: crate::semantic::suid::SUID,
         position: u32,
         is_directory: bool,
+        protected: bool,
     },
     /// Legacy ramfs embedded file — handle into the ramfs fd table, which
     /// remains the backing store for the read-only embedded-files store.

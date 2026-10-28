@@ -1272,6 +1272,11 @@ fn handle_open_path(path: &str, flags: u64) -> u64 {
     let want_create = (flags & open_flags::CREATE) != 0;
     let want_dir = (flags & open_flags::DIRECTORY) != 0;
 
+    // Creating a file under /apps|/bin is an install — console-only.
+    if want_create && !ring3_install_mutation_allowed(path) {
+        return u64::MAX;
+    }
+
     let suid = match Namespace::resolve(path) {
         Ok(s) => s,
         Err(FsError::NotFound) if want_create => {
@@ -1345,7 +1350,10 @@ fn handle_open_path(path: &str, flags: u64) -> u64 {
     }
 
     match crate::process::with_current_fds_mut(|t| {
-        t.alloc(crate::process::FdEntry::Path { suid, position: 0, is_directory: is_dir })
+        t.alloc(crate::process::FdEntry::Path {
+            suid, position: 0, is_directory: is_dir,
+            protected: path_is_install_location(path),
+        })
     })
     .flatten()
     {
@@ -1410,7 +1418,7 @@ fn handle_fread(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
         Some(FdEntry::Console) => stdin_drain(buf_ptr, len),
 
         // Path-namespace FD: read the SemanticObject at the cursor, advance it.
-        Some(FdEntry::Path { suid, position, is_directory }) => {
+        Some(FdEntry::Path { suid, position, is_directory, .. }) => {
             if is_directory { return u64::MAX; } // use SYS_READDIR
             let registry = crate::semantic::registry::global_registry();
             let obj = match registry.get(&suid) {
@@ -1551,8 +1559,14 @@ fn handle_fwrite(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
         // or io::Write::write_all looping — accumulate instead of clobbering).
         // Small files splice through a fixed stack buffer (kernel-core has no
         // allocator); larger writes fall back to whole-file overwrite.
-        Some(FdEntry::Path { suid, position, is_directory }) => {
+        Some(FdEntry::Path { suid, position, is_directory, protected }) => {
             if is_directory { return u64::MAX; }
+            // Overwriting a binary through an already-open fd is the same
+            // install-location mutation as create/rename/truncate (DEMO 97).
+            if protected && crate::scheduler::current_task_is_user() && !is_vouch_authority() {
+                crate::platform::log("[audit] DENY install-location overwrite by non-console ring-3 task (fd)\n");
+                return u64::MAX;
+            }
             // task #44: accept up to MAX_FILE_CONTENT (64 KiB); ≤256 B stays
             // inline, larger routes through heap-Allocated via from_bytes.
             let len = buf_len as usize;
@@ -1682,6 +1696,7 @@ fn handle_mkdir(path_ptr: u64, path_len: u64) -> u64 {
         Some(s) => s,
         None => return u64::MAX,
     };
+    if !ring3_install_mutation_allowed(path) { return u64::MAX; }
     match crate::fs::paths::Namespace::mkdir(path) {
         Ok(_) => 0,
         Err(_) => u64::MAX,
@@ -1695,6 +1710,7 @@ fn handle_unlink(path_ptr: u64, path_len: u64) -> u64 {
         Some(s) => s,
         None => return u64::MAX,
     };
+    if !ring3_install_mutation_allowed(path) { return u64::MAX; }
     match crate::fs::paths::Namespace::unlink(path) {
         Ok(()) => 0,
         Err(_) => u64::MAX,
@@ -1783,6 +1799,10 @@ fn handle_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> u64 
         Some(p) => p,
         None => return u64::MAX,
     };
+    if !ring3_install_mutation_allowed(old_path)
+        || !ring3_install_mutation_allowed(new_path) {
+        return u64::MAX;
+    }
     match crate::fs::paths::Namespace::rename(old_path, new_path) {
         Ok(()) => 0,
         Err(_) => u64::MAX,
@@ -1798,6 +1818,7 @@ fn handle_truncate(path_ptr: u64, path_len: u64, new_size: u64) -> u64 {
         Some(p) => p,
         None => return u64::MAX,
     };
+    if !ring3_install_mutation_allowed(path) { return u64::MAX; }
     match crate::fs::paths::Namespace::truncate(path, new_size as usize) {
         Ok(()) => 0,
         Err(_) => u64::MAX,
@@ -2246,6 +2267,26 @@ pub fn set_vouch_authority(task: usize) {
 fn is_vouch_authority() -> bool {
     let a = VOUCH_AUTHORITY_TASK.load(VouchOrdering::SeqCst);
     a != usize::MAX && crate::scheduler::current_task_index() == a
+}
+
+/// Governance (adversarial milestone, DEMO 97): /apps and /bin are the
+/// executable install locations — mutating them is an *install*, and installs
+/// go through the console's approval flow (semos-pkg). A Ring-3 task that is
+/// NOT the interactive console must not create, delete, rename, truncate, or
+/// overwrite anything there; otherwise a tier-0 agent could persist a binary
+/// outside the journaled, human-approved path (thesis attack #2).
+/// Kernel tasks and all other paths (/tmp, /var, ...) are unaffected.
+fn path_is_install_location(path: &str) -> bool {
+    path.starts_with("/apps/") || path.starts_with("/bin/")
+}
+fn ring3_install_mutation_allowed(path: &str) -> bool {
+    if !path_is_install_location(path) { return true; }
+    if !crate::scheduler::current_task_is_user() { return true; } // kernel tasks
+    if is_vouch_authority() { return true; } // the interactive console
+    crate::platform::log("[audit] DENY install-location mutation by non-console ring-3 task: ");
+    crate::platform::log(path);
+    crate::platform::log("\n");
+    false
 }
 
 /// One ephemeral vouch grant. Lives in RAM only — **vouches clear on reboot**,
