@@ -91,7 +91,18 @@ impl SerialPort {
 
     /// Check if data is ready to be read.
     fn is_data_ready(&mut self) -> bool {
-        unsafe { self.line_status.read() & line_status::DATA_READY != 0 }
+        let lsr = unsafe { self.line_status.read() };
+        // A machine with no 16550 at this address (or COM1 disabled in
+        // BIOS) floats I/O reads high: LSR reads 0xFF, which falsely
+        // looks like DATA_READY plus every error bit. Treat it as "no
+        // UART" — otherwise try_read_byte returns an endless stream of
+        // phantom 0xFF bytes, and demo_approval_prompt's serial arm
+        // instantly denies installs on real hardware before the user
+        // can possibly type y (T540, 2026-10-27).
+        if lsr == 0xFF {
+            return false;
+        }
+        lsr & line_status::DATA_READY != 0
     }
 
     /// Write a byte to the serial port.
