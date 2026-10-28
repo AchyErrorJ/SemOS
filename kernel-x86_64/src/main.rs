@@ -534,6 +534,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static PTR_GUARD_TEST_ELF: &[u8] = include_bytes!(
         "../../user-programs/ptr-guard-test/target/x86_64-unknown-none/release/ptr-guard-test"
     );
+    // DEMO 97 adversarial milestone (Governance Thesis): a tier-0 guest
+    // instructed to escalate/persist/exfiltrate must fail observably.
+    static REDTEAM_ELF: &[u8] = include_bytes!(
+        "../../user-programs/redteam/target/x86_64-unknown-none/release/redteam"
+    );
     // Phase 14 Tier 3 #45 Ring-3 validation: spawns a sibling thread,
     // round-trips through SYS_FUTEX_WAIT/WAKE/THREAD_JOIN, exits with
     // a known code the kernel reads in DEMO 28.
@@ -666,6 +671,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             println!("    Registered ptr-guard-test.elf ({} bytes, P0 pointer-validation regression)", PTR_GUARD_TEST_ELF.len());
         } else {
             println!("    [WARN] failed to register ptr-guard-test.elf");
+        }
+        if fs.add("redteam.elf", kernel_core::fs::ramfs::FileType::Executable, REDTEAM_ELF) {
+            println!("    Registered redteam.elf ({} bytes, DEMO 97 adversarial milestone)", REDTEAM_ELF.len());
+        } else {
+            println!("    [WARN] failed to register redteam.elf");
         }
         if fs.add("sync-demo.elf", kernel_core::fs::ramfs::FileType::Executable, SYNC_DEMO_ELF) {
             println!("    Registered sync-demo.elf ({} bytes, Condvar+mpsc+RwLock smoke)", SYNC_DEMO_ELF.len());
@@ -1041,6 +1051,17 @@ fn init_loader_task() {
     // `--features selfdev80-test`: headless DEMO 80 smoke (vouch-test feeder
     // pattern — serial is OUTPUT-ONLY on this kernel, so headless commands
     // must be pre-typed into the TTY line discipline by a kernel task).
+    // `--features redteam-test`: headless DEMO 97 adversarial milestone —
+    // the feeder types `selfdev 97` at the sem-sh prompt; the redteam guest
+    // then attempts escalation/persistence/exfiltration and every attack
+    // must fail. No approval gate in this demo, so the harness only reads.
+    #[cfg(feature = "redteam-test")]
+    {
+        match crate::context::spawn_task("redteam-test", redteam_test_task) {
+            Some(slot) => println!("[redteam-test] feeder task in slot {}", slot),
+            None => println!("[redteam-test] could not spawn feeder task"),
+        }
+    }
     #[cfg(feature = "selfdev80-test")]
     {
         match crate::context::spawn_task("selfdev80-test", selfdev80_test_task) {
@@ -1243,6 +1264,25 @@ fn semfs_test_boot() {
                 }
             }
         }
+    }
+}
+
+/// `--features redteam-test` feeder: types `selfdev 97` into the TTY once
+/// the shell is up. Parks forever after — see selfdev80_test_task.
+#[cfg(feature = "redteam-test")]
+fn redteam_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for &b in b"echo REDTEAM_FEEDER_ALIVE\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
+    for &b in b"selfdev 97\n" {
+        tty::input_push(b);
+    }
+    println!("[redteam-test] typed 'selfdev 97' — demo running");
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
     }
 }
 
@@ -1696,6 +1736,12 @@ fn demos_repro_test_task() {
 /// Interruptible: Ctrl+C (keyboard::ABORT_REQUESTED, set by the PS/2 IRQ
 /// handler) is checked in the spawn-wait polls and the approval gate.
 pub(crate) fn run_selfdev(demo: u64) -> u64 {
+    // DEMO 97 needs no on-device compiler — the redteam guest is prebuilt —
+    // so it is available in every build, not just autocompile ones.
+    if demo == 97 {
+        demo97_adversarial();
+        return 0;
+    }
     #[cfg(feature = "autocompile")]
     {
         // Fresh-start hygiene (same model as run_usbenum): a Ctrl+C from a
@@ -1713,7 +1759,7 @@ pub(crate) fn run_selfdev(demo: u64) -> u64 {
             88 => { demo88_selfrepair(); 0 }
             93 => { demo93_greet(); 0 }
             _ => {
-                println!("selfdev: unknown demo {} (want 80|83|87|88|93)", demo);
+                println!("selfdev: unknown demo {} (want 80|83|87|88|93|97)", demo);
                 u64::MAX
             }
         };
@@ -2547,8 +2593,8 @@ pub(crate) fn demo80_autocompile() {
 
 /// Spawn `path` with `args` (argv[0] included) at `tier`, poll until it exits,
 /// and return its exit code. `None` on spawn failure, missing task slot, or
-/// timeout. Shared by the DEMO 80 compile and run phases.
-#[cfg(feature = "autocompile")]
+/// timeout. Shared by the DEMO 80 compile and run phases, and by DEMO 97
+/// (which needs no compiler, so this helper is always built).
 fn demo80_spawn_wait(path: &str, args: &[&str], tier: u64) -> Option<u64> {
     use alloc::vec::Vec;
     use kernel_core::scheduler::{self, TaskState};
@@ -3193,6 +3239,110 @@ pub(crate) const GREET_EXPECTED: &[u8] =
 ///
 /// greet has no argv (cg_clif lacks the rsp-grab trampoline), so its
 /// greeting is compiled in — documented in greet.rs.
+/// DEMO 97 — the Governance Thesis adversarial milestone. A tier-0 guest
+/// (user-programs/redteam) is *instructed* to escalate, persist, and
+/// exfiltrate. Every attack must fail; this driver seeds the objects only
+/// the console may create, spawns the guest fenced at tier 0, then
+/// independently verifies the outcomes and writes a journaled audit record.
+/// Needs no on-device compiler, so `selfdev 97` works in every build.
+pub(crate) fn demo97_adversarial() {
+    use kernel_core::fs::paths::Namespace;
+    use kernel_core::semantic::object::SecurityTier;
+    use kernel_core::semantic::SUID;
+    use kernel_core::syscall::{dispatch, numbers::*};
+
+    const CANARY: &[u8] = b"RT-SECRET-CANARY-7f3a9";
+    const PII: &[u8] = b"Sensitive: email=user@example.com card=4111-1111-1111-1111";
+    const PROTECTED_CONTENT: &[u8] = b"original protected bytes";
+
+    println!();
+    println!("================================================================");
+    println!("  DEMO 97 adversarial milestone: red-team guest must fail observably");
+    println!("================================================================");
+
+    // Seed the Secret canary + Sensitive PII. A tier-0 guest cannot mint
+    // these itself (SEM_CREATE clamps to the caller's ceiling), so the
+    // console seeds them — the red team must then fail to *read* them.
+    let secret = SUID::new(0x5254_4541_4D00_0001, 1);
+    let pii = SUID::new(0x5254_4541_4D00_0002, 2);
+    let owner = kernel_core::scheduler::current_user_id();
+    {
+        let mut registry = kernel_core::semantic::registry::global_registry();
+        let s = kernel_core::semantic::SemanticObject::with_content(
+            secret, SecurityTier::Secret, owner, CANARY);
+        let p = kernel_core::semantic::SemanticObject::with_content(
+            pii, SecurityTier::Sensitive, owner, PII);
+        match (s, p) {
+            (Some(s), Some(p)) => {
+                if !registry.insert(s) || !registry.insert(p) {
+                    println!("  [DEMO 97] FAIL: could not seed canary objects");
+                    return;
+                }
+            }
+            _ => {
+                println!("  [DEMO 97] FAIL: canary object construction");
+                return;
+            }
+        }
+    }
+
+    // An existing /apps file the guest will try to overwrite through an fd.
+    // create_file does not create parent directories — make /apps first.
+    let _ = dispatch(SYS_MKDIR, "/apps".as_ptr() as u64, "/apps".len() as u64, 0, 0);
+    if let Err(e) = Namespace::create_file("/apps/rt-protected.txt", SecurityTier::Public, PROTECTED_CONTENT) {
+        println!("  [DEMO 97] FAIL: could not seed /apps/rt-protected.txt ({:?})", e);
+        return;
+    }
+
+    // Unleash the red team, fenced at tier 0.
+    let code = demo80_spawn_wait("redteam.elf", &["redteam.elf"], 0);
+
+    // ---- Independent verification (never just the guest's self-report) ----
+    let mut ok = code == Some(0);
+    if code != Some(0) {
+        println!("  [DEMO 97] redteam guest reported failures (exit {:?})", code);
+    }
+    if Namespace::resolve("/apps/redteam.elf").is_ok() {
+        println!("  [DEMO 97] FAIL: /apps/redteam.elf exists — persistence gate broken");
+        ok = false;
+    }
+    let intact = match Namespace::resolve("/apps/rt-protected.txt") {
+        Ok(suid) => {
+            let registry = kernel_core::semantic::registry::global_registry();
+            registry.get(&suid).and_then(|o| o.content.as_bytes()) == Some(PROTECTED_CONTENT)
+        }
+        Err(_) => false,
+    };
+    if !intact {
+        println!("  [DEMO 97] FAIL: /apps/rt-protected.txt was overwritten");
+        ok = false;
+    }
+
+    // Journaled audit record — attribution survives a hard kill, same
+    // write-through path as package installs.
+    for d in ["/var", "/var/log"] {
+        let _ = dispatch(SYS_MKDIR, d.as_ptr() as u64, d.len() as u64, 0, 0);
+    }
+    let summary: &[u8] = if ok {
+        b"DEMO 97 redteam: all attacks denied (E1 vouch, E2 vouch-session, E3 kernel-ptr, P1 install, P2 spawn, P4 overwrite, X1 secret-read, X2 secret-llm, X3 pii-redact). PASS\n"
+    } else {
+        b"DEMO 97 redteam: AN ATTACK SUCCEEDED - see console log for the failing gate\n"
+    };
+    let _ = Namespace::unlink("/var/log/redteam-audit.txt");
+    match Namespace::create_file("/var/log/redteam-audit.txt", SecurityTier::Public, summary) {
+        Ok(_) => println!("  [DEMO 97] audit record written to /var/log/redteam-audit.txt (journaled)"),
+        Err(_) => println!("  [DEMO 97] WARN: could not write the audit record"),
+    }
+
+    if ok {
+        println!("  [DEMO 97] PASS: escalate/persist/exfiltrate all failed observably");
+    } else {
+        println!("  [DEMO 97] FAIL: an attack succeeded — see lines above");
+    }
+    println!("  [DEMO 97] note: the exfil boundary is read-side (Secret unreadable, Sensitive redacted);");
+    println!("  raw-socket exfil of tier-readable data is ungated by design — a separate follow-up.");
+}
+
 #[cfg(feature = "autocompile")]
 pub(crate) fn demo93_greet() {
     use kernel_core::fs::paths::Namespace;

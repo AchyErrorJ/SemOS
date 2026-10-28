@@ -64,6 +64,10 @@ tui-stress-test = []
 # `selfdev 80` spontaneously chains into the full demo suite, which then
 # wedges at DEMO 8 — types the user's exact command sequence over the TTY.
 demos-repro-test = ["autocompile"]
+# `redteam-test`: headless DEMO 97 adversarial milestone — a feeder types
+# `selfdev 97` at the sem-sh prompt. No autocompile needed (the redteam
+# guest is prebuilt) and no approval gate, so the harness only reads.
+redteam-test = []
 # `hub-test`: headless DEMO 98 hub pipeline for QEMU runs — feeder installs
 # the `lights` package (registers its hub intent) and starts the hub; the
 # harness's host shim plays voice gateway (TCP) + lamp (UDP). Implies

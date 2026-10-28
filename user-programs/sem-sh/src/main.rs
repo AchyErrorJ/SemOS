@@ -932,7 +932,7 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             println!("  usbenum             re-run xHCI port enum (after plugging in a device)");
             println!("  netinfo             network stack + active NIC/e1000e diagnostics");
             println!("  demos               run the full boot DEMO suite (ESC aborts)");
-            println!("  selfdev N           run self-dev demo N (80|83|87|88|93) — autocompile builds only");
+            println!("  selfdev N           run self-dev demo N (80|83|87|88|93 autocompile only; 97 any build)");
             println!("  semos ...           package manager (M43/M44): update | list | fetch <pkg> | install <pkg> | remove <pkg>");
             println!("  rebuild ...         self-rebuild slots (M22a): status | stage | boot-next | keep | revert");
             println!("  hub ...               smart-home hub (DEMO 98): start | stop | intents");
@@ -992,9 +992,9 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             // interaction happens right here while the command runs. Needs an
             // autocompile kernel build (the demos drive the on-device rustc).
             let n: u64 = match argv.get(1).and_then(|s| s.parse().ok()) {
-                Some(n @ (80 | 83 | 87 | 88 | 93)) => n,
+                Some(n @ (80 | 83 | 87 | 88 | 93 | 97)) => n,
                 _ => {
-                    println!("selfdev: usage: selfdev 80|83|87|88|93");
+                    println!("selfdev: usage: selfdev 80|83|87|88|93|97");
                     return 2;
                 }
             };
