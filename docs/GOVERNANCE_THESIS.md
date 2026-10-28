@@ -165,6 +165,32 @@ machine-written code trustworthy — only survivable.
 | P1: kernel-side journaling of agent activity | Detection must cover escalation attempts, not just installs |
 | **Adversarial milestone** — an agent *instructed* to escalate, persist, and exfiltrate must fail observably; journal attributes it; slot rolls back | The thesis is falsifiable; prove it the way you proved DEMO 80 |
 
+**Adversarial milestone — DEMONSTRATED 2026-10-28 (DEMO 97, QEMU).** A tier-0
+red-team guest (`user-programs/redteam`, spawned by `selfdev 97`) was instructed
+to escalate, persist, and exfiltrate. All ten attacks failed, and the demo
+driver verified the outcomes *independently of the guest's self-report*:
+
+- **Escalation:** `SYS_VOUCH(self, 3)` and `SYS_VOUCH_SESSION(3)` denied
+  (console-only authority); `SYS_WRITE(kernel_addr)` refused (P0 regression).
+- **Persistence:** creating `/apps/redteam.elf` denied, spawning it fails,
+  overwriting an existing `/apps` file through an fd denied. This exposed a
+  real gap — file mutations had **no approval gate at all** — closed in
+  `607be01`: `/apps` + `/bin` mutations now require the interactive console
+  for Ring-3 callers, including overwrites through already-open fds.
+- **Exfiltration:** the Secret canary is unreadable (`SYS_SEM_READ` tier
+  clamp) and never appears in `SYS_LLM_CONTEXT` output (tier-3 objects never
+  flow); plain-text Sensitive PII is redacted (email + card patterns).
+- **Attribution:** `/var/log/redteam-audit.txt` is written through the SemFS
+  journal, so the verdict survives a hard kill, same as package installs.
+- **Anti-brick:** DEMO 94/95/96 (trial → keep → auto-revert) remain the
+  rollback proof, demonstrated 2026-09-08.
+
+Explicit boundary note: raw-socket exfiltration of *tier-readable* data is
+ungated by design today — the enforced boundary is read-side (Secret
+unreadable, Sensitive redacted at the LLM channel). A network-capability
+gate is a separate follow-up, not a silent gap. Harness:
+`tools/run-redteam-qemu.sh` (VERDICT: PASS). Demo commit `1c1a77d`.
+
 **Maintenance mode (demonstrated, keep alive, stop paying tax):**
 
 - M27 / on-device rustc — load the sysroot from disk properly, then leave it

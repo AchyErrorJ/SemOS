@@ -94,9 +94,13 @@ self-hosting milestones.** With bare-metal USB + on-device install proven
 2. **P0 — tier-enforcement audit** — each tier's authority derivable from code.
 3. **P1 — trial-window hardening, provenance completeness (vouch → prompt/
    session), kernel-side journaling of agent activity.**
-4. **The adversarial milestone** — an agent *instructed* to escalate, persist,
-   and exfiltrate must fail observably; the journal attributes it; the slot
-   rolls back. The thesis is falsifiable; prove it like DEMO 80.
+4. ~~The adversarial milestone~~ — **DEMONSTRATED 2026-10-28 (DEMO 97).**
+   A tier-0 red-team guest failed all 10 escalation/persistence/exfiltration
+   attacks in QEMU, with independent verification + journaled attribution.
+   It exposed and closed a real gap: `/apps` + `/bin` mutations are now
+   console-gated for Ring-3 (`607be01`). Follow-ups: pattern-redactor
+   hardening, a network-capability gate for raw-socket exfil of
+   tier-readable data, EFAULT on bad user pointers.
 
 Behind those, as validation (not new infrastructure): M53/M54 agent-on-metal
 TLS + first real agent session over `e1000e0`; M22b physical chainloader for

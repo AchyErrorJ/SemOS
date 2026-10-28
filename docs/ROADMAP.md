@@ -8,6 +8,18 @@ When you finish a milestone, flip its checkbox in this file and update the [Proj
 
 Phase 8 (network → first remote LLM call) is closed. See [`PHASE_8_ROADMAP.md`](PHASE_8_ROADMAP.md) for that phase's historical detail. The current frontier is Phase 9.
 
+> **2026-10-28 (later) — adversarial milestone DEMONSTRATED (DEMO 97).** The
+> Governance Thesis's falsifiability test now exists and passes in QEMU:
+> a tier-0 red-team guest instructed to escalate/persist/exfiltrate failed
+> all 10 attacks, with independent kernel-side verification and a journaled
+> audit record (`/var/log/redteam-audit.txt`). Building it exposed a real
+> hole — `/apps` + `/bin` file mutations had no approval gate — now closed
+> (`607be01`, console-only for Ring-3, including fd overwrites). Demo commit
+> `1c1a77d`, harness `tools/run-redteam-qemu.sh`. `selfdev 97` runs in any
+> build (no compiler needed). Remaining frontier: pattern-redactor
+> hardening, a network-capability gate for raw-socket exfil of tier-readable
+> data, and EFAULT-instead-of-task-kill on bad user pointers.
+>
 > **2026-10-28 — bare-metal USB + on-device package install work on the T540;
 > the frontier re-points at the Governance Thesis.** Lynx Point xHCI is fully
 > brought up on metal: all USB-2/3 ports route to xHCI (XUSB2PR/USB3PSSEN),
