@@ -232,3 +232,24 @@ everywhere; (5) vendoring briefs index.
   install. Replaced with a real fixed-layout round-trip format
   (`security/policy.rs` v2, all variants covered, round-trip unit test).
   127 kernel-core tests green; slim + uid-test builds boot to shell.
+- **2026-10-28 follow-up: independent re-verification on `main` (post-USB
+  work).** The remaining items above were re-checked against the live tree:
+  (a) singleton locking is **closed** — `global_registry()`,
+  `global_context_redactor()`, and `global_policy_engine()` all return
+  `sync::MutexGuard`, no aliased `&'static mut` hand-outs;
+  (b) `ct_eq`-everywhere is **closed on production paths** — the WPA2
+  4-way MIC check uses `ct_eq` at `wireless/iwlwifi_device.rs:2500`
+  (the `wpa2.rs:228` `==` is the KAT self-test, not production); vouch
+  hash, vouch-session password, pairing, WireGuard MACs, and Poly1305 tags
+  were already constant-time. Remaining `==` hits are futex values, DER
+  tags, magic signatures, and public image hashes — not secrets;
+  (c) unmapped-user-pointer `#PF` no longer halts the machine — the kernel
+  fault handler kills the faulting *task* (`interrupts.rs:366`), so the
+  residual gap is a per-task DoS, not a system halt or an escalation;
+  returning EFAULT instead of killing the task is robustness polish, P2;
+  (d) `from_raw_parts` in `kernel-core/src/syscall/` exists only inside
+  the caller-aware validators (3 sites). 128/128 kernel-core tests pass.
+  **Net:** every Critical/High escalation primitive in this review is
+  closed. The thesis frontier is now the *adversarial milestone* (prove
+  an instructed-to-escalate agent fails observably), with pattern-redactor
+  hardening and vendoring-brief coverage as the remaining small items.
