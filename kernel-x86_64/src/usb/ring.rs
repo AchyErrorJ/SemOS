@@ -103,6 +103,11 @@ pub mod cc {
     pub const SUCCESS: u8 = 1;
     pub const SHORT_PACKET: u8 = 13;
     pub const STALL_ERROR: u8 = 6;
+    /// Command Ring Stopped — posted when the ring halts via CRCR.CS/CA
+    /// or an internal ring error. Spec Table 6-90.
+    pub const COMMAND_RING_STOPPED: u8 = 24;
+    /// Command Aborted — completion for a command aborted via CRCR.CA.
+    pub const COMMAND_ABORTED: u8 = 25;
 }
 
 /// Isoch TRB dword layouts (spec §6.4.1.1). We schedule single-TRB TDs, so

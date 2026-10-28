@@ -736,6 +736,11 @@ pub fn ehci_dump() {
 /// bits. Must run BEFORE the EHCI halt/reset sequence (to prevent any
 /// final SMI as we halt the controller). Safe across multiple
 /// controllers and idempotent.
+///
+/// Not in the call path since 2026-10-17 (see init() note): T540 field
+/// log showed the write can't clear the RW1C status bits anyway and the
+/// SMI enables were never armed. Kept for reference.
+#[allow(dead_code)]
 pub fn disarm_ehci_smi() {
     const EHCI_CLASS: u8 = 0x0C;
     const EHCI_SUBCLASS: u8 = 0x03;
@@ -820,6 +825,11 @@ pub fn start_ehci_clocks() {
 /// (start_ehci_clocks) is not enough — the controller must be halted,
 /// HCRESET'd, and then started so the PHY state machine is fully ungated.
 /// Called while xHCI is also in HCRST, so both controllers come up clean.
+///
+/// Not in the call path since 2026-10-17 (see init() note): it HCRESET'd the
+/// EHCI companions mid-xHCI-reset, then ehci::init() reset them again —
+/// Linux probes EHCI once, after xHCI. Kept for reference.
+#[allow(dead_code)]
 pub fn reset_and_start_ehci_full() {
     const EHCI_CLASS: u8 = 0x0C;
     const EHCI_SUBCLASS: u8 = 0x03;
@@ -983,14 +993,17 @@ fn intel_pch_port_routing(loc: pci::Location) {
     // mask reads zero (some Lynx Point steppings lock the mask register
     // but still honor the routing write).
     pci::write_u32(loc.bus, loc.slot, loc.func, intel_pch::USB3PSSEN, 0xFFFFFFFF);
-    // USB-2 routing depends on whether a companion EHCI exists. With an
-    // EHCI present (W540 / Lynx Point) the standalone EHCI driver owns
-    // the USB-2 ports — xHCI's USB-2 reset has never worked on that
-    // chipset (~30 builds of PLS=Polling PED=0), so route USB-2 AWAY
-    // from xHCI (XUSB2PR=0), Windows-7 style. Without EHCI (modern PCH,
-    // QEMU) xHCI must take everything.
+    // USB-2 routing: ALWAYS claim USB-2 for xHCI. The earlier heuristic
+    // routed USB-2 to the companion EHCI when one exists (W540-era: "xHCI
+    // USB-2 reset never worked on Lynx Point"), but SemOS has no EHCI
+    // driver — EHCI-routed ports are dead ports. T540 field log 2026-10-17
+    // showed the exact symptom: "enumerated 1 USB device(s)" (only the
+    // dock hub, vendor=17EF) with a USB-2 stick invisible on EHCI, and
+    // [usb0] LBA 0 read FAILED. If a PCH truly can't complete a USB-2
+    // reset on xHCI, the per-port diagnostics now name it; routing back
+    // to EHCI only makes sense once an EHCI driver exists.
     let has_ehci = pci::find_by_class(0x0C, 0x03, 0x20).is_some();
-    let xusb2pr_val: u32 = if has_ehci { 0 } else { 0xFFFFFFFF };
+    let xusb2pr_val: u32 = 0xFFFFFFFF;
     pci::write_u32(loc.bus, loc.slot, loc.func, intel_pch::XUSB2PR, xusb2pr_val);
     // Read back what actually got set — BIOS can lock these via SMM and
     // silently refuse our writes. Cache for usbinfo.
@@ -1006,9 +1019,9 @@ fn intel_pch_port_routing(loc: pci::Location) {
         });
     }
     println!(
-        "[xhci] Intel PCH routing: USB3PSSEN<-0xFFFFFFFF (mask=0x{:08X} now=0x{:08X})  XUSB2PR<-0x{:08X} (mask=0x{:08X} now=0x{:08X}, USB-2 {} )",
+        "[xhci] Intel PCH routing: USB3PSSEN<-0xFFFFFFFF (mask=0x{:08X} now=0x{:08X})  XUSB2PR<-0x{:08X} (mask=0x{:08X} now=0x{:08X}, USB-2 -> xHCI, EHCI companion {} )",
         usb3prm, usb3pssen_now, xusb2pr_val, xusb2prm, xusb2pr_now,
-        if has_ehci { "-> EHCI" } else { "-> xHCI" }
+        if has_ehci { "present (undriven)" } else { "absent" }
     );
 }
 
@@ -1209,41 +1222,24 @@ pub fn init() -> bool {
         }
     }
 
-    // ---- USB2PHYCM: try SETTING bit 7 instead of clearing ----
-    // Earlier code assumed bit 7 = gate (clear to enable). On Raptor Lake
-    // (P1 Gen 6) the opposite may be true: bit 7 = PHY-enable/PLL-lock.
-    // HCRST may leave it at 0x00, disabling the USB-2 digital state machine
-    // so PR is accepted but chirp detection fails (PED never asserts).
-    if loc.vendor_id() == 0x8086 {
-        let usb2phycm = pci::read_u32(loc.bus, loc.slot, loc.func, 0xE0);
-        pci::write_u32(loc.bus, loc.slot, loc.func, 0xE0, usb2phycm | (1 << 7));
-        let after = pci::read_u32(loc.bus, loc.slot, loc.func, 0xE0);
-        crate::usb::usbdbg!("[xhci] USB2PHYCM 0x{:08X} -> 0x{:08X} (bit7 SET)", usb2phycm, after);
-    }
-
-    // W540 USB-2 grind iter 2: disarm BIOS SMI on EHCI BEFORE touching it.
-    // LEGCTLSTS=0xC0080000 (per usbinfo dump) means SMI fires on PCI
-    // command writes and ownership changes; BIOS handler then interferes
-    // with our port reset. Writing LEGCTLSTS=0 clears all SMI enables.
-    disarm_ehci_smi();
-
-    // Lynx Point shares the USB-2 PHY reference clock between xHCI and EHCI.
-    // BIOS often leaves EHCI halted, which gates the PHY. Just setting RS=1
-    // (start_ehci_clocks) is not enough — the EHCI controller must go through
-    // a full HCRESET to bring the PHY out of its default gated state. We do
-    // this while xHCI is still in HCRST so both controllers come up clean.
-    reset_and_start_ehci_full();
-
-    // Starting EHCI may change USB2PHYCM on some PCH generations.
-    // Ensure bit 7 stays set (PHY enable hypothesis for Raptor Lake).
-    if loc.vendor_id() == 0x8086 {
-        let usb2phycm = pci::read_u32(loc.bus, loc.slot, loc.func, 0xE0);
-        if usb2phycm & (1 << 7) == 0 {
-            pci::write_u32(loc.bus, loc.slot, loc.func, 0xE0, usb2phycm | (1 << 7));
-            let after = pci::read_u32(loc.bus, loc.slot, loc.func, 0xE0);
-            crate::usb::usbdbg!("[xhci] USB2PHYCM re-set after EHCI start: 0x{:08X} -> 0x{:08X}", usb2phycm, after);
-        }
-    }
+    // 2026-10-17: the W540-era "USB-2 grind" pokes (USB2PHYCM bit-7 force,
+    // EHCI SMI disarm, EHCI halt+HCRESET+restart) were removed from this
+    // path. They never produced a working USB-2 reset on Lynx Point even
+    // when they were in, Linux does none of them, and each one disturbs
+    // exactly the shared PHY/clock state the reset handshake depends on:
+    //   - USB2PHYCM bit7 was a Raptor Lake hypothesis applied to all Intel
+    //     PCHs; on Lynx Point its semantics differ.
+    //   - disarm_ehci_smi wrote 0 to LEGCTLSTS, which cannot clear the
+    //     RW1C status bits (boot log: before=after=0xC0000000) — and the
+    //     SMI *enables* were never armed anyway, so the theory was a ghost.
+    //   - reset_and_start_ehci_full HCRESET'd the EHCI companions while
+    //     xHCI was itself mid-HCRST, then ehci::init() reset them AGAIN.
+    //     Linux probes EHCI exactly once, after xHCI, and leaves it running.
+    // What remains is the Linux-equivalent minimal sequence: XUSB2PR/USB3PSSEN
+    // routing (above), BIOS handoff, HCRST, RS=1. EHCI is only *started* (not
+    // reset) by start_ehci_clocks() in enumerate_ports(), matching the
+    // BIOS-left-it-running state Linux enumerates against.
+    // The functions stay in tree (dead_code) as reference for other chipsets.
 
     // ---- Configure number of device slots enabled ----
     // Use the controller's actual MaxSlots (from HCSPARAMS1), not our
@@ -1450,6 +1446,13 @@ pub fn poll_event() -> Option<Trb> {
             return Some(trb);
         }
     }
+    poll_event_hw()
+}
+
+/// Hardware-ring-only variant of `poll_event` — never consults the software
+/// backlog. `wait_for_event` uses this so an event a waiter just rejected
+/// can't be handed back to that same waiter on the next iteration.
+fn poll_event_hw() -> Option<Trb> {
     let info = unsafe { INFO? };
     unsafe {
         let trb_ptr = &raw const EVENT_RING.trbs[EVT_CONS.dequeue];
@@ -1477,30 +1480,108 @@ pub fn poll_event() -> Option<Trb> {
     }
 }
 
+/// Wait until an event satisfying `want` arrives, examining each event at
+/// most ONCE per call: the backlog is drained into a local stash first, then
+/// only the hardware ring is polled. Rejected events are returned to the
+/// backlog on exit so nothing is lost — but a stale event can never cycle
+/// through the same waiter forever.
+///
+/// This replaces the old "push non-matching events back inside the wait
+/// loop" pattern, which wedged the whole driver on the T540 (2026-10-19):
+/// one late AddressDevice completion was pushed to the backlog, `poll_event`
+/// pops the backlog first, so every subsequent command wait re-examined that
+/// same event until its deadline — the hardware ring was never read again
+/// and every command timed out (cc=255) from then on.
+fn wait_for_event<F: FnMut(&Trb) -> bool>(ticks_to_wait: u64, mut want: F) -> Option<Trb> {
+    let mut stash: [Option<Trb>; EVT_BACKLOG_SIZE] = [None; EVT_BACKLOG_SIZE];
+    let mut stash_n = 0usize;
+    let mut result: Option<Trb> = None;
+
+    // Phase 1: backlog — each entry examined exactly once.
+    while let Some(evt) = unsafe { pop_backlog() } {
+        if want(&evt) {
+            result = Some(evt);
+            break;
+        }
+        if stash_n < stash.len() {
+            stash[stash_n] = Some(evt);
+            stash_n += 1;
+        }
+    }
+    // Phase 2: hardware ring only.
+    if result.is_none() {
+        let deadline = kernel_core::platform::ticks() + ticks_to_wait;
+        while kernel_core::platform::ticks() < deadline {
+            if let Some(evt) = poll_event_hw() {
+                if want(&evt) {
+                    result = Some(evt);
+                    break;
+                }
+                if stash_n < stash.len() {
+                    stash[stash_n] = Some(evt);
+                    stash_n += 1;
+                }
+            }
+            core::hint::spin_loop();
+        }
+    }
+    for i in 0..stash_n {
+        unsafe { push_backlog(stash[i].unwrap()); }
+    }
+    result
+}
+
 /// Spin-wait for a Command Completion Event with matching command TRB
 /// physical address. Returns the completion code (1=SUCCESS) and the
 /// slot id reported by the completion. Bounded spin; returns
 /// `(0xFF, 0)` on timeout so callers can log a clear failure.
 pub fn wait_command_completion(cmd_trb_phys: u64) -> (u8, u8) {
-    let deadline = kernel_core::platform::ticks() + kernel_core::scheduler::SCHEDULER_TICK_HZ; // ~1 s
-    while kernel_core::platform::ticks() < deadline {
-        if let Some(evt) = poll_event() {
-            if evt.trb_type() == trb_type::COMMAND_COMPLETION_EVENT {
-                if evt.parameter == cmd_trb_phys {
-                    return (evt.completion_code(), evt.slot_id());
-                } else {
-                    // Some other command completed; save for later.
-                    unsafe { push_backlog(evt); }
-                    continue;
+    let found = wait_for_event(kernel_core::scheduler::SCHEDULER_TICK_HZ as u64, |evt| {
+        evt.trb_type() == trb_type::COMMAND_COMPLETION_EVENT && evt.parameter == cmd_trb_phys
+    });
+    match found {
+        Some(evt) => (evt.completion_code(), evt.slot_id()),
+        None => {
+            // Timeout forensics (T540 wedge, 2026-10-19): CRCR tells us
+            // whether the controller ever executed the command (CRCR stuck
+            // AT our TRB = command never ran; CRCR past it = completion
+            // event lost or misrouted). Field log showed CRCR stuck at
+            // 0x8 (CA=1) — the command ring stopped. A Command Ring Stopped
+            // event has a parameter that does NOT match our TRB, so
+            // wait_for_event would have stashed it in the backlog: dump the
+            // backlog, the raw event ring around the consumer, and the
+            // interrupter registers to find it.
+            if let Some(info) = unsafe { INFO } {
+                let crcr = unsafe { read_u64(info.op_base + op_reg::CRCR as u64) };
+                let usbcmd = unsafe { read_u32(info.op_base + op_reg::USBCMD as u64) };
+                let sts = unsafe { read_u32(info.op_base + op_reg::USBSTS as u64) };
+                let iman = unsafe { read_u32(info.run_base + rt_reg::IR0_IMAN as u64) };
+                let erdp = unsafe { read_u64(info.run_base + rt_reg::IR0_ERDP as u64) };
+                crate::usb::usbdbg!("[xhci] command TIMEOUT waiting for TRB @ 0x{:X}; CRCR=0x{:X} USBCMD=0x{:08X} USBSTS=0x{:08X} IMAN=0x{:08X} ERDP=0x{:X}",
+                    cmd_trb_phys, crcr, usbcmd, sts, iman, erdp);
+                unsafe {
+                    let dq = EVT_CONS.dequeue;
+                    crate::usb::usbdbg!("[xhci]   consumer dequeue={} ccs={}", dq, EVT_CONS.ccs as u8);
+                    for k in 0..4usize {
+                        let i = (dq + k) % RING_SIZE;
+                        let t = core::ptr::read_volatile(&raw const EVENT_RING.trbs[i]);
+                        crate::usb::usbdbg!("[xhci]   evtring[{}]: cycle={} type={} cc={} slot={} param=0x{:X}",
+                            i, (t.control & 1) as u8, t.trb_type(), t.completion_code(),
+                            t.slot_id(), t.parameter);
+                    }
+                    let mut h = EVT_BACKLOG_HEAD;
+                    while h != EVT_BACKLOG_TAIL {
+                        let t = EVT_BACKLOG[h];
+                        crate::usb::usbdbg!("[xhci]   backlog[{}]: type={} cc={} slot={} ep={} param=0x{:X}",
+                            h, t.trb_type(), t.completion_code(), t.slot_id(),
+                            t.endpoint_id(), t.parameter);
+                        h = (h + 1) % EVT_BACKLOG_SIZE;
+                    }
                 }
-            } else {
-                // Port status changes etc. — save for other waiters.
-                unsafe { push_backlog(evt); }
             }
+            (0xFF, 0)
         }
-        core::hint::spin_loop();
     }
-    (0xFF, 0)
 }
 
 // ============================================================================
@@ -1524,6 +1605,190 @@ fn issue_no_op_cmd() -> bool {
     ring_doorbell(info.db_base, 0, 0);
     let (cc, _) = wait_command_completion(trb_phys);
     cc == cc::SUCCESS
+}
+
+/// Recover the command ring after a command timeout (spec §4.6.1.2).
+///
+/// T540 field logs (2026-10-22): AddressDevice to the 4 GB stick hangs the
+/// Lynx Point xHC mid-transaction — no completion, no error event, ever —
+/// and every command queued behind it then times out too. Linux survives
+/// this by aborting the ring: set CRCR.CA, wait for the Command Ring
+/// Stopped event, then re-arm CRCR at the next un-executed TRB.
+///
+/// The aborted command's TRB is skipped (CMD_PROD already points past it),
+/// so the caller must treat the aborted command as failed and NOT expect
+/// its completion.
+///
+/// Returns true if the ring accepts commands again (verified with a NoOp).
+fn recover_command_ring() -> bool {
+    let info = unsafe { match INFO { Some(i) => i, None => return false } };
+    // The hung TRB is the most recently enqueued one. (enqueue points one
+    // past it; if enqueue wrapped to 0 the hung TRB is just before the Link.)
+    let hung_idx = unsafe {
+        let e = CMD_PROD.enqueue;
+        if e == 0 { RING_SIZE - 2 } else { e - 1 }
+    };
+    let hung_phys = cmd_trb_phys_at(hung_idx);
+    crate::usb::usbdbg!("[xhci] attempting command-ring abort (hung TRB @ 0x{:X})", hung_phys);
+
+    // Write CRCR = hung TRB pointer | CA. Per CVE-2021-47434 the full
+    // 64 bits must carry a valid dequeue pointer — some controllers latch
+    // the upper half mid-abort. Keep RCS at the producer cycle state.
+    let pcs = unsafe { CMD_PROD.pcs } as u64;
+    unsafe {
+        write_u64(info.op_base + op_reg::CRCR as u64, hung_phys | (1 << 3) | pcs);
+    }
+
+    // Wait for the Command Ring Stopped / Command Aborted completion.
+    // Match ANY command completion — during recovery they're all ours.
+    let stopped = wait_for_event(kernel_core::scheduler::SCHEDULER_TICK_HZ as u64, |evt| {
+        evt.trb_type() == trb_type::COMMAND_COMPLETION_EVENT
+    });
+    match stopped {
+        Some(evt) => crate::usb::usbdbg!("[xhci] abort completion: cc={} param=0x{:X} (24=ring stopped, 25=aborted)",
+            evt.completion_code(), evt.parameter),
+        None => {
+            crate::usb::usbdbg!("[xhci] command-ring abort did not complete — controller hard-hung");
+            // T540 (2026-10-22): the abort completion never arrives either —
+            // the Lynx Point xHC is fully wedged. Signal enumerate_ports to
+            // escalate to a full HCRST re-init.
+            unsafe { XHCI_HARD_HUNG = true; }
+            return false;
+        }
+    }
+
+    // Re-arm the ring at the next un-executed TRB (CMD_PROD.enqueue).
+    // That slot is unwritten, so its cycle bit won't match — the controller
+    // simply sees an empty ring until we enqueue the next command.
+    let next_phys = cmd_trb_phys_at(unsafe { CMD_PROD.enqueue });
+    unsafe {
+        write_u64(info.op_base + op_reg::CRCR as u64, next_phys | pcs);
+    }
+    crate::usb::usbdbg!("[xhci] command ring re-armed @ 0x{:X}", next_phys);
+
+    // Verify with a NoOp.
+    let ok = issue_no_op_cmd();
+    crate::usb::usbdbg!("[xhci] command-ring recovery {}", if ok { "OK" } else { "FAILED (NoOp)" });
+    ok
+}
+
+/// Set when recover_command_ring() found the controller fully wedged
+/// (no abort completion). enumerate_ports escalates to
+/// hard_reset_controller() and blacklists the offending port.
+static mut XHCI_HARD_HUNG: bool = false;
+
+/// Full HCRST + re-program of every runtime register and ring after a
+/// hard command-ring hang. This is init()'s back half without the PCI
+/// discovery / PCH routing / BIOS handoff (all idempotent and already
+/// done). All slots and port state are destroyed — the caller must treat
+/// every previously enumerated device as gone and re-scan ports.
+fn hard_reset_controller() -> bool {
+    let info = unsafe { match INFO { Some(i) => i, None => return false } };
+    crate::usb::usbdbg!("[xhci] HARD RESET: full controller re-init after command-ring hard hang");
+    unsafe {
+        // Halt.
+        let cmd = read_u32(info.op_base + op_reg::USBCMD as u64);
+        write_u32(info.op_base + op_reg::USBCMD as u64, cmd & !usbcmd::RS);
+        for _ in 0..1_000_000 {
+            let sts = read_u32(info.op_base + op_reg::USBSTS as u64);
+            if sts & usbsts::HCH != 0 { break; }
+            core::hint::spin_loop();
+        }
+        // HCRST.
+        let cmd = read_u32(info.op_base + op_reg::USBCMD as u64);
+        write_u32(info.op_base + op_reg::USBCMD as u64, cmd | usbcmd::HCRST);
+        let mut spins: u64 = 0;
+        loop {
+            let c = read_u32(info.op_base + op_reg::USBCMD as u64);
+            let s = read_u32(info.op_base + op_reg::USBSTS as u64);
+            if (c & usbcmd::HCRST) == 0 && (s & usbsts::CNR) == 0 { break; }
+            spins += 1;
+            if spins > 100_000_000 {
+                crate::usb::usbdbg!("[xhci] HARD RESET failed: HCRST never cleared");
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        // CONFIG: MaxSlotsEn.
+        let cfg = read_u32(info.op_base + op_reg::CONFIG as u64);
+        write_u32(info.op_base + op_reg::CONFIG as u64,
+                  (cfg & !0xFF) | (info.max_slots as u32 & 0xFF));
+        // DCBAA: wipe stale slot pointers, keep the scratchpad array entry.
+        let sp = DCBAA.0[0];
+        DCBAA = Dcbaa([0; MAX_SLOTS + 1]);
+        DCBAA.0[0] = sp;
+        let dcbaa_phys = match phys_of(&raw const DCBAA as u64) {
+            Some(p) => p,
+            None => return false,
+        };
+        write_u64(info.op_base + op_reg::DCBAAP as u64, dcbaa_phys);
+        // Command ring: fresh producer, CRCR = base | RCS(1).
+        init_command_ring(&raw mut COMMAND_RING, CMD_RING_PHYS);
+        write_u64(info.op_base + op_reg::CRCR as u64, CMD_RING_PHYS | 1);
+        CMD_PROD = Producer::new();
+        // Event ring: wipe stale TRBs so old cycle bits can't masquerade
+        // as fresh events, then re-program ERSTSZ/ERDP/ERSTBA.
+        for t in EVENT_RING.trbs.iter_mut() { *t = Trb::zero(); }
+        let erst_phys = match phys_of(&raw const ERST as u64) {
+            Some(p) => p,
+            None => return false,
+        };
+        write_u32(info.run_base + rt_reg::IR0_ERSTSZ as u64, 1);
+        write_u64(info.run_base + rt_reg::IR0_ERDP as u64, EVT_RING_PHYS);
+        write_u64(info.run_base + rt_reg::IR0_ERSTBA as u64, erst_phys);
+        EVT_CONS = Consumer::new();
+        EVT_BACKLOG_HEAD = 0;
+        EVT_BACKLOG_TAIL = 0;
+        // Run.
+        let cmd = read_u32(info.op_base + op_reg::USBCMD as u64);
+        write_u32(info.op_base + op_reg::USBCMD as u64, cmd | usbcmd::RS);
+        for _ in 0..1_000_000 {
+            let sts = read_u32(info.op_base + op_reg::USBSTS as u64);
+            if sts & usbsts::HCH == 0 { break; }
+            core::hint::spin_loop();
+        }
+        // Correct our CCS against the controller's first post-reset event,
+        // mirroring init()'s cycle detection (~190 ms bound).
+        let eint_deadline = kernel_core::platform::ticks() + 12;
+        while kernel_core::platform::ticks() < eint_deadline {
+            let sts = read_u32(info.op_base + op_reg::USBSTS as u64);
+            if sts & usbsts::EINT != 0 {
+                write_u32(info.op_base + op_reg::USBSTS as u64, sts | usbsts::EINT);
+                let ctrl = core::ptr::read_volatile(
+                    &raw const EVENT_RING.trbs[EVT_CONS.dequeue].control);
+                let hw_cycle = (ctrl & 1) != 0;
+                if hw_cycle != EVT_CONS.ccs {
+                    EVT_CONS.ccs = hw_cycle;
+                    crate::usb::usbdbg!("[xhci] HARD RESET: ccs corrected to {}", hw_cycle as u8);
+                }
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        // HCRST dropped port power: re-assert PP on every port, then give
+        // VBUS a moment before the caller re-scans.
+        for port in 1..=info.max_ports {
+            let pa = info.op_base + op_reg::PORTSC_BASE as u64 + ((port as u64 - 1) * 0x10);
+            let s = read_u32(pa);
+            if s & portsc::PP == 0 {
+                write_u32(pa, (s & !portsc::RW1C_MASK) | portsc::PP);
+            }
+        }
+        let settle = kernel_core::platform::ticks() + 31; // ~500 ms
+        while kernel_core::platform::ticks() < settle {
+            core::hint::spin_loop();
+        }
+        XHCI_HARD_HUNG = false;
+    }
+    // Slots died with the reset — drop all per-slot bookkeeping.
+    unsafe {
+        DEVICE = None;
+        MSC = None;
+        ENUMERATED_SLOTS = [None; MAX_SLOTS + 1];
+        SLOT_TOPOLOGIES = [None; MAX_SLOTS + 1];
+    }
+    crate::usb::usbdbg!("[xhci] HARD RESET complete, controller running again");
+    true
 }
 
 /// Write the doorbell register. Doorbell 0 is for the host controller
@@ -1631,6 +1896,12 @@ pub fn enumerate_ports() -> usize {
     // re-reset already-enumerated devices. Bit N set = port N+1 done.
     // 21 ports max on Lynx Point, so u32 is plenty.
     let mut tried_ports: u32 = 0;
+    // Ports whose device hard-hung the xHC (AddressDevice wedge). These are
+    // blacklisted for the whole boot — after each HCRST re-init they're
+    // skipped so one poison device can't loop the controller forever.
+    let mut hung_ports: u32 = 0;
+    // Set when the controller couldn't be revived at all.
+    let mut fatal = false;
 
     // Up to 4 enumeration passes (1 initial + 3 retries). iPhone-class
     // devices sometimes take 1-2 seconds to bring up their USB stack
@@ -1657,8 +1928,9 @@ pub fn enumerate_ports() -> usize {
         let mut new_ccs_found = false;
 
     for port in 1..=info.max_ports {
-        // Skip ports we already enumerated in a previous pass.
-        if tried_ports & (1u32 << (port - 1)) != 0 {
+        // Skip ports we already enumerated in a previous pass, and ports
+        // blacklisted for hard-hanging the controller.
+        if (tried_ports | hung_ports) & (1u32 << (port - 1)) != 0 {
             continue;
         }
         let portsc_addr = info.op_base + op_reg::PORTSC_BASE as u64
@@ -1684,6 +1956,11 @@ pub fn enumerate_ports() -> usize {
         let initial = unsafe { read_u32(portsc_addr) };
         let already_enabled = initial & portsc::PED != 0;
         let pr_mask = pr_mask_for_version(info.hciversion);
+        // 2026-10-17: every failing T540 port produced NO attempt prints,
+        // which is only reachable via already_enabled or the success break —
+        // i.e. PED flaps. Print the entry state so the next trace says which.
+        crate::usb::usbdbg!("[xhci] port {} initial PORTSC=0x{:08X} already_enabled={}",
+            port, initial, already_enabled as u8);
         if !already_enabled {
             // USB 2.0 spec §7.1.7.5: after a device connects, the host must
             // wait for the connection to debounce (≥100 ms) before reset.
@@ -1693,10 +1970,12 @@ pub fn enumerate_ports() -> usize {
             while kernel_core::platform::ticks() < debounce {
                 core::hint::spin_loop();
             }
-            // After debounce, clear any latched CSC so it doesn't race with PR.
+            // After debounce, clear ALL latched change bits, not just CSC:
+            // a stale PRC makes the attempt-0 wait loop exit instantly, and
+            // Intel PCH ignores a PR write while PRC is still latched.
             let post_debounce = unsafe { read_u32(portsc_addr) };
-            if post_debounce & portsc::CSC != 0 {
-                unsafe { write_u32(portsc_addr, (post_debounce & !portsc::RW1C_MASK) | portsc::CSC); }
+            if post_debounce & portsc::RW1C_MASK != 0 {
+                unsafe { write_u32(portsc_addr, (post_debounce & !portsc::RW1C_MASK) | portsc::RW1C_MASK); }
             }
 
             for attempt in 0..3 {
@@ -1717,6 +1996,8 @@ pub fn enumerate_ports() -> usize {
                     unsafe { write_u32(portsc_addr, neutral | pr_mask); }
                 }
                 let post_write = unsafe { read_u32(portsc_addr) };
+                crate::usb::usbdbg!("[xhci] port {} attempt {} pre=0x{:08X} post_write=0x{:08X}",
+                    port, attempt, pre, post_write);
 
                 // Wait up to ~240ms (15 ticks @ 62 Hz) for reset to complete.
                 // USB-2 spec mandates ≥10ms SE0; some flash drives need
@@ -1771,9 +2052,18 @@ pub fn enumerate_ports() -> usize {
 
                 let after = unsafe { read_u32(portsc_addr) };
                 if after & portsc::PED != 0 {
-                    // Success — clear all RW1C bits now that the port is enabled.
-                    unsafe { write_u32(portsc_addr, (after & !portsc::RW1C_MASK) | portsc::RW1C_MASK); }
-                    break; // success
+                    // PED asserted. The 2026-10-18 T540 watcher trace proved
+                    // the enable is genuinely stable (~512ms of clean samples)
+                    // and that what killed it was OUR success-path PORTSC
+                    // write: a full RW1C-mask clear on a live Lynx Point USB-2
+                    // port disables it (port 20, the working hub, takes the
+                    // no-write already_enabled path and survives; QEMU
+                    // tolerates the write). So: no PORTSC write here at all.
+                    // Latched change bits are harmless for us — we poll
+                    // PORTSC directly rather than keying off events.
+                    crate::usb::usbdbg!("[xhci] port {} attempt {} PED asserted (PORTSC=0x{:08X}) — success, no clear-write",
+                        port, attempt, after);
+                    break;
                 }
                 crate::usb::usbdbg!("[xhci] port {} attempt {} PR cleared but PED=0 (PORTSC=0x{:08X} pr_mask=0x{:08X})", port, attempt, after, pr_mask);
 
@@ -1810,11 +2100,20 @@ pub fn enumerate_ports() -> usize {
                     }
                 }
             }
+        } else {
+            crate::usb::usbdbg!("[xhci] port {} already enabled at entry (PORTSC=0x{:08X}) — skipping reset", port, initial);
         }
         // Drain any events generated by this port before moving on.
+        // 2026-10-18: with the success-path clear-write removed, the drain is
+        // the last remaining suspect if a port still dies — bracket it with
+        // PORTSC reads so the trace isolates it.
+        let pre_drain = unsafe { read_u32(portsc_addr) };
         while poll_event().is_some() {}
-
         let portsc_after = unsafe { read_u32(portsc_addr) };
+        if pre_drain != portsc_after {
+            crate::usb::usbdbg!("[xhci] port {} PORTSC changed across event drain: 0x{:08X} -> 0x{:08X}",
+                port, pre_drain, portsc_after);
+        }
         if portsc_after & portsc::PED == 0 {
             crate::usb::usbdbg!("[xhci] port {} not enabled after reset (PORTSC=0x{:08X} PLS={} speed={} pr_mask=0x{:08X})",
                 port, portsc_after,
@@ -1828,8 +2127,10 @@ pub fn enumerate_ports() -> usize {
         // USB 3.0 devices (and some finicky USB 2.0 firmware) need a short
         // settle time after PED=1 before they reliably respond to SET_ADDRESS.
         // The iPhone 16 Pro on SuperSpeed has been observed to NAK the first
-        // AddressDevice command if we rush it.
-        let settle = kernel_core::platform::ticks() + 10;
+        // AddressDevice command if we rush it. 2026-10-22: raised 10 -> 60
+        // ticks (~1 s) — the T540's 4 GB stick hard-hangs the Lynx Point
+        // xHC when SET_ADDRESS arrives before its MCU is ready.
+        let settle = kernel_core::platform::ticks() + 60;
         while kernel_core::platform::ticks() < settle {
             core::hint::spin_loop();
         }
@@ -1838,9 +2139,27 @@ pub fn enumerate_ports() -> usize {
         // device, not just the first.  (Earlier single-device limit was a
         // leftover from the keyboard-only era.)
         let mut first_enum_ok = false;
-        if enumerate_device(Topology::root(port), speed) {
+        if enumerate_device(Topology::root(port), speed, false) {
             enumerated += 1;
             first_enum_ok = true;
+        }
+        // If enumeration hard-hung the controller (a device whose
+        // AddressDevice wedges the command ring — T540 stick), recover
+        // with a full HCRST re-init, blacklist the port, and continue the
+        // scan on the fresh controller. Everything enumerated so far is
+        // gone (slots die with HCRST), but hung ports are skipped so we
+        // can't loop forever.
+        if unsafe { XHCI_HARD_HUNG } {
+            hung_ports |= 1u32 << (port - 1);
+            tried_ports |= 1u32 << (port - 1);
+            enumerated = 0; // all slots died with the reset
+            if hard_reset_controller() {
+                crate::usb::usbdbg!("[xhci] port {} blacklisted (hung controller); scan continues on fresh xHC", port);
+                continue;
+            }
+            crate::usb::usbdbg!("[xhci] controller unrecoverable — stopping USB enumeration");
+            fatal = true;
+            break;
         }
 
         // For SuperSpeed devices that enabled after PR but then failed
@@ -1876,7 +2195,7 @@ pub fn enumerate_ports() -> usize {
                 while kernel_core::platform::ticks() < settle2 {
                     core::hint::spin_loop();
                 }
-                if enumerate_device(Topology::root(port), speed) {
+                if enumerate_device(Topology::root(port), speed, false) {
                     enumerated += 1;
                 }
             }
@@ -1886,12 +2205,82 @@ pub fn enumerate_ports() -> usize {
         tried_ports |= 1u32 << (port - 1);
     } // end for port
 
+        if fatal {
+            break;
+        }
         // If this retry pass found no new CCS=1 ports, no point in
         // continuing — additional waiting won't help.
         if pass > 0 && !new_ccs_found {
             break;
         }
     } // end for pass
+
+    // ---- Second chance for controller-hanging ports (BSR=1) ----
+    // Retry each blacklisted port once with the Address Device command's
+    // Block-Set-Address-Request bit: the xHC then skips its own SET_ADDRESS
+    // transaction — the operation that hard-hangs Lynx Point on the T540's
+    // 4GB stick — and enumerate_device issues SET_ADDRESS itself as a plain
+    // control transfer, which times out cleanly if the device is truly
+    // unresponsive instead of wedging the command ring.
+    for port in 1..=info.max_ports {
+        if hung_ports & (1u32 << (port - 1)) == 0 {
+            continue;
+        }
+        crate::usb::usbdbg!("[xhci] port {} second chance: reset + AddressDevice(BSR=1)", port);
+        let portsc_addr = info.op_base + op_reg::PORTSC_BASE as u64
+            + ((port as u64 - 1) * 0x10);
+        let pr_mask = pr_mask_for_version(info.hciversion);
+        let s = unsafe { read_u32(portsc_addr) };
+        if s & portsc::CCS == 0 {
+            crate::usb::usbdbg!("[xhci] port {} second chance: device gone (PORTSC=0x{:08X})", port, s);
+            continue;
+        }
+        // Clear latched change bits, debounce, then PR.
+        if s & portsc::RW1C_MASK != 0 {
+            unsafe { write_u32(portsc_addr, (s & !portsc::RW1C_MASK) | portsc::RW1C_MASK); }
+        }
+        let debounce = kernel_core::platform::ticks() + 8;
+        while kernel_core::platform::ticks() < debounce {
+            core::hint::spin_loop();
+        }
+        let s = unsafe { read_u32(portsc_addr) };
+        let neutral = s & !(portsc::RW1C_MASK | portsc::LWS | portsc::WPR | portsc::PLS_MASK);
+        unsafe { write_u32(portsc_addr, neutral | pr_mask); }
+        let prc_deadline = kernel_core::platform::ticks() + 15;
+        while kernel_core::platform::ticks() < prc_deadline {
+            let s = unsafe { read_u32(portsc_addr) };
+            if s & portsc::PED != 0 || s & (portsc::PRC | portsc::WRC) != 0 { break; }
+            core::hint::spin_loop();
+        }
+        let ped_deadline = kernel_core::platform::ticks() + 15;
+        while kernel_core::platform::ticks() < ped_deadline {
+            let s = unsafe { read_u32(portsc_addr) };
+            if s & portsc::PED != 0 { break; }
+            core::hint::spin_loop();
+        }
+        let after = unsafe { read_u32(portsc_addr) };
+        if after & portsc::PED == 0 {
+            crate::usb::usbdbg!("[xhci] port {} second chance: reset failed (PORTSC=0x{:08X})", port, after);
+            continue;
+        }
+        let speed = ((after & portsc::SPEED_MASK) >> portsc::SPEED_SHIFT) as u8;
+        let settle = kernel_core::platform::ticks() + 60;
+        while kernel_core::platform::ticks() < settle {
+            core::hint::spin_loop();
+        }
+        if enumerate_device(Topology::root(port), speed, true) {
+            enumerated += 1;
+            hung_ports &= !(1u32 << (port - 1));
+            println!("[xhci] port {} second chance SUCCEEDED via BSR=1", port);
+        } else if unsafe { XHCI_HARD_HUNG } {
+            // Even the BSR path wedged the controller. Revive it so the
+            // ports stay usable, and leave the port blacklisted for good.
+            crate::usb::usbdbg!("[xhci] port {} second chance hard-hung the controller again — giving up on this device", port);
+            hard_reset_controller();
+        } else {
+            crate::usb::usbdbg!("[xhci] port {} second chance failed (clean)", port);
+        }
+    }
 
     if connected == 0 {
         crate::usb::usbdbg!("[xhci] no connected devices on any of {} root-hub ports", info.max_ports);
@@ -1947,20 +2336,48 @@ static mut SLOT_TOPOLOGIES: [Option<Topology>; MAX_SLOTS + 1] = [None; MAX_SLOTS
 ///  - Read full 18-byte device descriptor
 ///  - Read configuration descriptor, parse interface + endpoint
 ///  - If HID boot keyboard, set up the Interrupt-IN transfer ring
-fn enumerate_device(topology: Topology, speed: u8) -> bool {
+///
+/// `bsr` sets the Address Device command's Block-Set-Address-Request bit:
+/// the xHC skips its own SET_ADDRESS transaction and we issue it ourselves
+/// on EP0 afterward. Used for the second-chance pass over ports whose
+/// device hard-hung the command ring on the xHC-generated SET_ADDRESS
+/// (T540 4GB stick on Lynx Point, 2026-10-22) — a control-transfer timeout
+/// is recoverable; a wedged command ring is not.
+fn enumerate_device(topology: Topology, speed: u8, bsr: bool) -> bool {
     // Backwards-compatible alias used by the rest of this function.
     let port = topology.root_hub_port;
     let info = unsafe { match INFO { Some(i) => i, None => return false } };
+    let portsc_addr = info.op_base + op_reg::PORTSC_BASE as u64
+        + ((port as u64 - 1) * 0x10);
+    // T540 wedge forensics (2026-10-19): the command ring died after the
+    // first AddressDevice — log the port state at entry so the field log
+    // shows whether the port was still enabled when the commands stalled.
+    crate::usb::usbdbg!("[xhci] port {} enumerate_device entry PORTSC=0x{:08X}",
+        port, unsafe { read_u32(portsc_addr) });
 
     // ---- EnableSlot ----
-    let idx = unsafe { CMD_PROD.enqueue };
-    let cmd_phys = cmd_trb_phys_at(idx);
-    let control = (trb_type::ENABLE_SLOT_CMD as u32) << 10;
-    unsafe { enqueue_command(&raw mut COMMAND_RING, &mut CMD_PROD, 0, 0, control); }
-    ring_doorbell(info.db_base, 0, 0);
-    let (cc, slot_id) = wait_command_completion(cmd_phys);
-    if cc != cc::SUCCESS || slot_id == 0 {
-        crate::usb::usbdbg!("[xhci] EnableSlot failed: cc={} slot={}", cc, slot_id);
+    let mut slot_id = 0u8;
+    for attempt in 0..2 {
+        let idx = unsafe { CMD_PROD.enqueue };
+        let cmd_phys = cmd_trb_phys_at(idx);
+        let control = (trb_type::ENABLE_SLOT_CMD as u32) << 10;
+        unsafe { enqueue_command(&raw mut COMMAND_RING, &mut CMD_PROD, 0, 0, control); }
+        ring_doorbell(info.db_base, 0, 0);
+        let (cc, sid) = wait_command_completion(cmd_phys);
+        if cc == cc::SUCCESS && sid != 0 {
+            slot_id = sid;
+            break;
+        }
+        crate::usb::usbdbg!("[xhci] EnableSlot attempt {} failed: cc={} slot={}", attempt, cc, sid);
+        // cc=255 means the command ring never answered — a previous
+        // device's hung command (T540: stick AddressDevice) still blocks
+        // it. Abort + re-arm the ring, then retry EnableSlot once.
+        if cc == 0xFF && attempt == 0 && recover_command_ring() {
+            continue;
+        }
+        return false;
+    }
+    if slot_id == 0 {
         return false;
     }
 
@@ -2031,7 +2448,9 @@ fn enumerate_device(topology: Topology, speed: u8) -> bool {
     for retry in 0..2 {
         let idx = unsafe { CMD_PROD.enqueue };
         let cmd_phys = cmd_trb_phys_at(idx);
-        let control = ((trb_type::ADDRESS_DEVICE_CMD as u32) << 10) | ((slot_id as u32) << 24);
+        let control = ((trb_type::ADDRESS_DEVICE_CMD as u32) << 10)
+            | ((slot_id as u32) << 24)
+            | if bsr { 1 << 9 } else { 0 }; // BSR = bit 9
         unsafe {
             enqueue_command(
                 &raw mut COMMAND_RING, &mut CMD_PROD,
@@ -2046,7 +2465,22 @@ fn enumerate_device(topology: Topology, speed: u8) -> bool {
             address_ok = true;
             break;
         }
-        crate::usb::usbdbg!("[xhci] AddressDevice attempt {} failed: cc={}", retry, cc);
+        crate::usb::usbdbg!("[xhci] AddressDevice attempt {} failed: cc={} PORTSC=0x{:08X}",
+            retry, cc, unsafe { read_u32(portsc_addr) });
+        // cc=255 = command timeout: the xHC hung mid-transaction (T540:
+        // the 4 GB stick's SET_ADDRESS wedges the Lynx Point command
+        // ring). Abort + re-arm the ring, then allow one retry — without
+        // recovery every later command on every port times out too.
+        if cc == 0xFF {
+            if retry == 0 && recover_command_ring() {
+                let retry_wait = kernel_core::platform::ticks() + 6;
+                while kernel_core::platform::ticks() < retry_wait {
+                    core::hint::spin_loop();
+                }
+                continue;
+            }
+            return false;
+        }
         // Only retry on USB Transaction Error (cc=4); other codes are fatal.
         if cc != 4 || retry == 1 {
             return false;
@@ -2060,6 +2494,31 @@ fn enumerate_device(topology: Topology, speed: u8) -> bool {
     }
     if !address_ok {
         return false;
+    }
+
+    if bsr {
+        // BSR=1 left the device at the default address; send SET_ADDRESS
+        // ourselves on EP0. The xHC snoops the completed transfer and
+        // updates the Slot Context's USB Device Address (spec §4.6.5).
+        // Use the slot id as the address — unique by construction.
+        let slot_addr = unsafe { DEVICE_CTXS[si].0.slot_read().usb_device_address() };
+        crate::usb::usbdbg!("[xhci] port {} BSR=1: slot ctx address={} before manual SET_ADDRESS", port, slot_addr);
+        if !control_out(slot_id, 0x00, request::SET_ADDRESS, slot_id as u16, 0, 0) {
+            crate::usb::usbdbg!("[xhci] port {} manual SET_ADDRESS({}) failed (BSR path)", port, slot_id);
+            // EP0 liveness probe: can we talk to the device at the default
+            // address at all? A descriptor read here (vs SET_ADDRESS above)
+            // separates "device silent on EP0" from "SET_ADDRESS rejected".
+            let mut probe = DeviceDescriptor::default();
+            let probe_ok = control_in(slot_id, 0x80, request::GET_DESCRIPTOR,
+                (desc_type::DEVICE as u16) << 8, 0, 18,
+                &mut probe as *mut _ as *mut u8, 18);
+            let probe_vendor = probe.id_vendor;
+            let probe_product = probe.id_product;
+            crate::usb::usbdbg!("[xhci] port {} BSR EP0 probe GET_DESCRIPTOR -> {} (vendor=0x{:04X} product=0x{:04X})",
+                port, probe_ok as u8, probe_vendor, probe_product);
+            return false;
+        }
+        crate::usb::usbdbg!("[xhci] port {} manual SET_ADDRESS({}) ok (BSR path)", port, slot_id);
     }
 
     let usb_addr = unsafe { DEVICE_CTXS[si].0.slot_read().usb_device_address() };
@@ -2668,31 +3127,30 @@ fn control_in_phys(
     // instead of the Status TRB, so we match by (slot_id, endpoint_id)
     // rather than exact TRB pointer — strict pointer equality caused an
     // infinite push/pop ping-pong with the event backlog.
-    let deadline = kernel_core::platform::ticks() + 2 * kernel_core::scheduler::SCHEDULER_TICK_HZ; // ~2 s
-    while kernel_core::platform::ticks() < deadline {
-        if let Some(evt) = poll_event() {
-            if evt.trb_type() == trb_type::TRANSFER_EVENT {
-                if evt.slot_id() != slot_id || evt.endpoint_id() != 1 {
-                    unsafe { push_backlog(evt); }
-                    continue;
-                }
-                let cc = evt.completion_code();
-                if cc == cc::SUCCESS || cc == cc::SHORT_PACKET {
-                    return true;
-                }
-                if cc == cc::STALL_ERROR {
-                    crate::usb::usbdbg!("[xhci] control_in stall (cc={})", cc);
-                    return false;
-                }
-                crate::usb::usbdbg!("[xhci] control_in bad cc={} slot={} ep=1",
-                    cc, slot_id);
+    let found = wait_for_event(2 * kernel_core::scheduler::SCHEDULER_TICK_HZ as u64, |evt| {
+        evt.trb_type() == trb_type::TRANSFER_EVENT
+            && evt.slot_id() == slot_id
+            && evt.endpoint_id() == 1
+    });
+    match found {
+        Some(evt) => {
+            let cc = evt.completion_code();
+            if cc == cc::SUCCESS || cc == cc::SHORT_PACKET {
+                return true;
+            }
+            if cc == cc::STALL_ERROR {
+                crate::usb::usbdbg!("[xhci] control_in stall (cc={})", cc);
                 return false;
             }
+            crate::usb::usbdbg!("[xhci] control_in bad cc={} slot={} ep=1",
+                cc, slot_id);
+            false
         }
-        core::hint::spin_loop();
+        None => {
+            crate::usb::usbdbg!("[xhci] control_in timeout");
+            false
+        }
     }
-    crate::usb::usbdbg!("[xhci] control_in timeout");
-    false
 }
 
 /// Read a USB string descriptor (index `idx`) into `DMA_BUF` and print it.
@@ -2718,7 +3176,11 @@ fn read_string_descriptor(slot_id: u8, idx: u8, label: &str) -> bool {
         return false;
     }
     let s = unsafe { &DMA_BUF.0[..MAX_STR] };
-    let len = s[0] as usize;
+    // Clamp the device's claimed bLength to what we actually buffered —
+    // a long string (or a device that answers with a short packet into a
+    // zeroed tail) would otherwise walk the decode loop past the 64-byte
+    // slice. (T540 panic "len is 64, index is 64" on the Lite-On camera.)
+    let len = (s[0] as usize).min(MAX_STR);
     if len >= 2 && s[1] == 0x03 {
         // Valid string descriptor: decode UTF-16LE.
         let mut ascii = [0u8; 32];
@@ -2780,22 +3242,30 @@ pub(crate) fn control_out(
     ring_doorbell(info.db_base, slot_id, 1);
 
     // Match by slot + EP0 rather than exact TRB pointer (see control_in).
-    let deadline = kernel_core::platform::ticks() + 2 * kernel_core::scheduler::SCHEDULER_TICK_HZ; // ~2 s
-    while kernel_core::platform::ticks() < deadline {
-        if let Some(evt) = poll_event() {
-            if evt.trb_type() == trb_type::TRANSFER_EVENT {
-                if evt.slot_id() != slot_id || evt.endpoint_id() != 1 {
-                    unsafe { push_backlog(evt); }
-                    continue;
-                }
-                let cc = evt.completion_code();
-                return cc == cc::SUCCESS || cc == cc::SHORT_PACKET;
+    let found = wait_for_event(2 * kernel_core::scheduler::SCHEDULER_TICK_HZ as u64, |evt| {
+        evt.trb_type() == trb_type::TRANSFER_EVENT
+            && evt.slot_id() == slot_id
+            && evt.endpoint_id() == 1
+    });
+    match found {
+        Some(evt) => {
+            let cc = evt.completion_code();
+            if cc == cc::SUCCESS || cc == cc::SHORT_PACKET {
+                true
+            } else {
+                // Log the code — the T540 stick's BSR-path SET_ADDRESS
+                // completes with an error (not a timeout), and the code
+                // is the only evidence of why (4=transaction, 6=stall,
+                // 3=TRB error would be our own TRB construction).
+                crate::usb::usbdbg!("[xhci] control_out bad cc={} slot={} req={} ep=1", cc, slot_id, request);
+                false
             }
         }
-        core::hint::spin_loop();
+        None => {
+            crate::usb::usbdbg!("[xhci] control_out timeout");
+            false
+        }
     }
-    crate::usb::usbdbg!("[xhci] control_out timeout");
-    false
 }
 
 // ============================================================================
@@ -2923,31 +3393,30 @@ fn bulk_xfer(
     // Poll the event ring for a TRANSFER_EVENT on this slot/DCI.
     // Match by (slot_id, endpoint_id) rather than exact TRB pointer
     // so error events (which may point at the failing TRB) are consumed.
-    let mut spins: u32 = 0;
-    loop {
-        if let Some(evt) = poll_event() {
-            if evt.trb_type() == trb_type::TRANSFER_EVENT {
-                if evt.slot_id() != slot_id || evt.endpoint_id() != dci {
-                    unsafe { push_backlog(evt); }
-                    continue;
-                }
-                let cc = evt.completion_code();
-                if cc == cc::SUCCESS || cc == cc::SHORT_PACKET {
-                    // Residual length: high 8 bits of status are CC, low 24 bits
-                    // are TRB Transfer Length Remaining for a Normal TRB.
-                    let remaining = evt.transfer_remaining();
-                    return Some(len.saturating_sub(remaining));
-                }
-                crate::usb::usbdbg!("[xhci] bulk_xfer cc={} dci={} is_in={}", cc, dci, is_in);
-                return None;
+    // wait_for_event: rejected events are stashed, never re-examined by
+    // this waiter (the old push-backlog-inside-the-loop pattern wedged
+    // the driver on the T540 — see wait_for_event docs).
+    let found = wait_for_event(2 * kernel_core::scheduler::SCHEDULER_TICK_HZ as u64, |evt| {
+        evt.trb_type() == trb_type::TRANSFER_EVENT
+            && evt.slot_id() == slot_id
+            && evt.endpoint_id() == dci
+    });
+    match found {
+        Some(evt) => {
+            let cc = evt.completion_code();
+            if cc == cc::SUCCESS || cc == cc::SHORT_PACKET {
+                // Residual length: high 8 bits of status are CC, low 24 bits
+                // are TRB Transfer Length Remaining for a Normal TRB.
+                let remaining = evt.transfer_remaining();
+                return Some(len.saturating_sub(remaining));
             }
+            crate::usb::usbdbg!("[xhci] bulk_xfer cc={} dci={} is_in={}", cc, dci, is_in);
+            None
         }
-        spins = spins.wrapping_add(1);
-        if spins > 200_000_000 {
+        None => {
             crate::usb::usbdbg!("[xhci] bulk_xfer timeout dci={} is_in={}", dci, is_in);
-            return None;
+            None
         }
-        core::hint::spin_loop();
     }
 }
 
@@ -3450,7 +3919,7 @@ pub fn enumerate_child_of_hub(
         parent_port: port_on_hub,
         depth: child_depth,
     };
-    enumerate_device(topology, speed)
+    enumerate_device(topology, speed, false)
 }
 
 /// SYS_USBINFO — print every port + enumerated slot to the current TTY.
@@ -4768,10 +5237,61 @@ pub fn msc_read_blocks(dev: usize, lba: u32, count: u32, buf: &mut [u8]) -> bool
     true
 }
 
+/// Write `count` logical blocks starting at `lba` to MSC device `dev` via
+/// SCSI WRITE(10) over Bulk-Only Transport, chunking each transaction to
+/// BULK_DATA_BUF (the OUT data stage streams from that buffer, so each chunk
+/// is staged into it before its transaction). Returns true only on a fully
+/// successful write (CSW status 0, no short packet). This is what makes the
+/// SemFS journal / SRBL record persistence paths work on the bare-metal
+/// usb0 stick (see `persist_disk` in main.rs).
+pub fn msc_write_blocks(dev: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
+    use crate::usb::mass_storage::{self as msc_proto, scsi};
+    let msc = match enumerated_msc_at(dev) {
+        Some(m) => m,
+        None => return false,
+    };
+    let bs = if msc.capacity_bs == 0 { 512 } else { msc.capacity_bs };
+    if bs == 0 || buf.len() < (count as usize) * (bs as usize) {
+        return false;
+    }
+    let max_per = (MSC_XFER_BYTES as u32) / bs; // 8 sectors/transaction at 512 B
+    if max_per == 0 {
+        return false;
+    }
+    let mut done = 0u32;
+    while done < count {
+        let n = (count - done).min(max_per);
+        let data_len = n * bs;
+        let off = (done * bs) as usize;
+        // SAFETY: single-threaded syscall/boot context; the buffer is
+        // streamed out by the data stage of msc_transaction below.
+        unsafe {
+            BULK_DATA_BUF.0[..data_len as usize].copy_from_slice(&buf[off..off + data_len as usize]);
+        }
+        let mut cbw = [0u8; 31];
+        let cdb = scsi::write_10(lba + done, n as u16);
+        if msc_proto::build_cbw(&mut cbw, 0xC0_0000u32.wrapping_add(done), data_len, false, 0, &cdb)
+            .is_none()
+        {
+            return false;
+        }
+        let (xfer, st) = match msc_transaction(&msc, &cbw, false, data_len) {
+            Some(v) => v,
+            None => return false,
+        };
+        if st != 0 || xfer < data_len {
+            return false;
+        }
+        done += n;
+    }
+    true
+}
+
 /// USB Mass Storage exposed as a kernel-core `BlockDevice`, one per MSC slot
-/// (usb0..usb{MAX_MSC-1}). Read-only: the sysroot blob is copied FROM here TO
-/// the SATA disk, never written back. `dev` indexes `MSC_DEVS`, read per call,
-/// so the device tracks whatever is enumerated in that slot.
+/// (usb0..usb{MAX_MSC-1}). Writes go back to the stick via SCSI WRITE(10) —
+/// the SemFS journal and SRBL record persist there on bare metal. `dev`
+/// indexes `MSC_DEVS`, read per call, so the device tracks whatever is
+/// enumerated in that slot.
 pub struct UsbMsc {
     dev: usize,
 }
@@ -4799,10 +5319,22 @@ impl kernel_core::drivers::traits::BlockDevice for UsbMsc {
 
     fn write_blocks(
         &self,
-        _block: u64,
-        _buf: &[u8],
+        block: u64,
+        buf: &[u8],
     ) -> kernel_core::drivers::traits::DriverResult<()> {
-        Err(kernel_core::drivers::traits::DriverError::ReadOnly)
+        use kernel_core::drivers::traits::DriverError;
+        let bs = enumerated_msc_at(self.dev)
+            .map(|m| if m.capacity_bs == 0 { 512 } else { m.capacity_bs })
+            .unwrap_or(512);
+        let count = (buf.len() / bs as usize) as u32;
+        if count == 0 {
+            return Err(DriverError::BufferTooSmall);
+        }
+        if msc_write_blocks(self.dev, block as u32, count, buf) {
+            Ok(())
+        } else {
+            Err(DriverError::IoError)
+        }
     }
 
     fn block_size(&self) -> usize {
@@ -4831,6 +5363,12 @@ const USB_NAMES: [&str; MAX_MSC] = ["usb0", "usb1", "usb2", "usb3"];
 pub fn register_usb_with_kernel_core() -> bool {
     let mut any = false;
     for i in 0..MAX_MSC {
+        // Register only slots that actually hold an enumerated MSC device —
+        // registering all four unconditionally created phantom usb0..usb3
+        // block devices whose reads always fail (T540 log 2026-10-22).
+        if unsafe { (*core::ptr::addr_of!(MSC_DEVS))[i] }.is_none() {
+            continue;
+        }
         if kernel_core::drivers::registry::register_block(USB_NAMES[i], &USB_MSCS[i]) {
             any = true;
         }
