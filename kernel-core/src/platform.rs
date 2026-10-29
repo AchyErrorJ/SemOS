@@ -347,6 +347,14 @@ pub trait Platform: Send + Sync + 'static {
     /// Default returns false so platforms without an MMU reject it.
     fn map_user_region(&self, _cr3: u64, _addr: u64, _size: u64) -> bool { false }
 
+    /// Is the whole `[addr, addr+size)` range mapped AND user-accessible
+    /// in the caller's address space? Used by the syscall user-pointer
+    /// validators to return EFAULT for in-range-but-unmapped (or
+    /// kernel-only) pointers instead of letting them page-fault.
+    /// Default returns true: platforms without an MMU check keep the
+    /// previous range-only behavior.
+    fn user_range_mapped(&self, _cr3: u64, _addr: u64, _size: u64) -> bool { true }
+
     /// Phase 14 Tier 3 (#45) — Spawn a Ring-3 sibling task in an
     /// EXISTING address space.
     ///

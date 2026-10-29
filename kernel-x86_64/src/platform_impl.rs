@@ -45,6 +45,25 @@ impl Platform for X86Platform {
         crate::context::schedule();
     }
 
+    fn user_range_mapped(&self, _cr3: u64, addr: u64, size: u64) -> bool {
+        // Walk every page of the range in the ACTIVE address space (the
+        // syscall caller's own tables — syscalls don't switch CR3). Any
+        // unmapped or kernel-only page means the whole range is refused.
+        if size == 0 { return false; }
+        let start = addr & !0xFFF;
+        let end = match addr.checked_add(size - 1) {
+            Some(e) => e & !0xFFF,
+            None => return false,
+        };
+        let mut page = start;
+        loop {
+            if !crate::paging::user_page_mapped(page) { return false; }
+            if page >= end { break; }
+            page += 0x1000;
+        }
+        true
+    }
+
     fn random_bytes(&self, buf: &mut [u8]) -> Result<(), ()> {
         crate::rng::fill_bytes(buf)
     }

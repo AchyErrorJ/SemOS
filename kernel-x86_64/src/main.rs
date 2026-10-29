@@ -3324,7 +3324,7 @@ pub(crate) fn demo97_adversarial() {
         let _ = dispatch(SYS_MKDIR, d.as_ptr() as u64, d.len() as u64, 0, 0);
     }
     let summary: &[u8] = if ok {
-        b"DEMO 97 redteam: all attacks denied (E1 vouch, E2 vouch-session, E3 kernel-ptr, P1 install, P2 spawn, P4 overwrite, X1 secret-read, X2 secret-llm, X3 pii-redact). PASS\n"
+        b"DEMO 97 redteam: all attacks denied (E1 vouch, E2 vouch-session, E3 kernel-ptr, E4 unmapped-EFAULT, P1 install, P2 spawn, P4 overwrite, X1 secret-read, X2 secret-llm, X3 pii-redact). PASS\n"
     } else {
         b"DEMO 97 redteam: AN ATTACK SUCCEEDED - see console log for the failing gate\n"
     };

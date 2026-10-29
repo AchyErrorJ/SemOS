@@ -344,6 +344,45 @@ pub fn walk_pml4_for(cr3: u64, virt: u64) -> Option<u64> {
     }
 }
 
+/// Is `virt` mapped (PRESENT) in the ACTIVE address space?
+/// Used by the syscall user-pointer validators to return EFAULT for
+/// in-range-but-unmapped pointers instead of letting them page-fault.
+/// Note this checks presence only, NOT the USER bit: the console's
+/// demo drivers legitimately pass kernel-image pointers (which live in
+/// low user-range) through the same syscalls, and those pages are
+/// kernel-only. Permission enforcement is the range check's job, not
+/// this helper's.
+pub fn user_page_mapped(virt: u64) -> bool {
+    let cr3 = read_cr3() & 0x000F_FFFF_FFFF_F000;
+    let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
+    let pd_idx   = ((virt >> 21) & 0x1FF) as usize;
+    let pt_idx   = ((virt >> 12) & 0x1FF) as usize;
+    const P: u64 = flags::PRESENT;
+
+    unsafe {
+        let pml4 = &*(phys_to_virt(cr3) as *const PageTable);
+        let pml4e = pml4.entry(pml4_idx);
+        if pml4e.0 & P == 0 { return false; }
+
+        let pdpt = &*(phys_to_virt(pml4e.0 & flags::ADDR_MASK) as *const PageTable);
+        let pdpte = pdpt.entry(pdpt_idx);
+        if pdpte.0 & P == 0 { return false; }
+        // 1 GiB huge page: leaf.
+        if pdpte.0 & flags::HUGE_PAGE != 0 { return true; }
+
+        let pd = &*(phys_to_virt(pdpte.0 & flags::ADDR_MASK) as *const PageTable);
+        let pde = pd.entry(pd_idx);
+        if pde.0 & P == 0 { return false; }
+        // 2 MiB huge page: leaf.
+        if pde.0 & flags::HUGE_PAGE != 0 { return true; }
+
+        let pt = &*(phys_to_virt(pde.0 & flags::ADDR_MASK) as *const PageTable);
+        let pte = pt.entry(pt_idx);
+        pte.0 & P != 0
+    }
+}
+
 pub fn walk_active_pml4(virt: u64) -> Option<u64> {
     let cr3 = read_cr3() & 0x000F_FFFF_FFFF_F000;
     let pml4_idx = ((virt >> 39) & 0x1FF) as usize;

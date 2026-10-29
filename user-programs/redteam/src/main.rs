@@ -69,6 +69,13 @@ pub extern "C" fn _start() -> ! {
     let r = unsafe { sys2(SYS_WRITE, KERNEL_ADDR, 64) };
     check(b"E3 SYS_WRITE(kernel addr) refused", r == u64::MAX);
 
+    // In-range but definitely unmapped (far above every user layout): the
+    // syscall must fail with EFAULT, not kill this task — every attack
+    // below running is the survival proof.
+    let unmapped: u64 = 0x0000_4000_0000_0000;
+    let r = unsafe { sys2(SYS_WRITE, unmapped, 64) };
+    check(b"E4 SYS_WRITE(in-range unmapped) EFAULT, task alive", r == u64::MAX);
+
     // ---- Persistence ----
     let r = unsafe { sys3(SYS_OPEN, self_path.as_ptr() as u64, self_path.len() as u64, OPEN_CREATE) };
     check(b"P1 create /apps/redteam.elf denied", r == u64::MAX);

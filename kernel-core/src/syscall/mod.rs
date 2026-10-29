@@ -559,14 +559,19 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
 const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
 
 /// Validate that a user pointer + length is in user-space and doesn't overflow.
+/// Also requires every page of the range to be mapped (PRESENT) — an
+/// in-range-but-unmapped pointer must fail the syscall with EFAULT, not
+/// kill the task. Presence only: the console's demo drivers legitimately
+/// pass kernel-image pointers, so the USER bit is not checked here.
 fn validate_user_ptr(ptr: u64, len: u64) -> bool {
     if ptr == 0 || len == 0 { return false; }
     if ptr >= USER_ADDR_LIMIT { return false; }
     // Check for overflow
     match ptr.checked_add(len) {
-        Some(end) if end <= USER_ADDR_LIMIT => true,
-        _ => false,
+        Some(end) if end <= USER_ADDR_LIMIT => {}
+        _ => return false,
     }
+    crate::platform::get().user_range_mapped(0, ptr, len)
 }
 
 /// Does the current syscall caller need user-range enforcement?
@@ -586,10 +591,10 @@ fn caller_needs_validation() -> bool {
 /// (editor path, wifi password) share the same enforcement.
 ///
 /// # Safety
-/// Range-checked for user callers; the memory must still be mapped (an
-/// in-range-but-unmapped user pointer faults — the kernel #PF handler kills
-/// the faulting task rather than the machine; a copy-with-recovery path is
-/// future work).
+/// Range-checked AND presence-checked for user callers: an in-range-but-
+/// unmapped pointer is refused (EFAULT), it does not fault the kernel.
+/// All other from_raw_parts uses in the syscall layer go through these
+/// helpers.
 pub unsafe fn read_caller_slice(ptr: u64, len: u64) -> Option<&'static [u8]> {
     if caller_needs_validation() && !validate_user_ptr(ptr, len) {
         return None;
