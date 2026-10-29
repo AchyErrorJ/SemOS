@@ -295,8 +295,9 @@ impl ContextAwareRedactor {
 
     /// Find medical-specific patterns
     fn find_medical_pattern(&self, content: &[u8]) -> Option<(usize, &'static [u8])> {
-        // Medical record numbers: MRN followed by digits
-        if content.len() >= 7 && &content[..3] == b"MRN" {
+        // Medical record numbers: MRN followed by digits (case-insensitive —
+        // lowercase "mrn123456" used to slip through).
+        if content.len() >= 7 && starts_with_icase(content, b"MRN") {
             // Look for MRN followed by number
             let mut end = 3;
             while end < content.len() && (content[end].is_ascii_digit() || content[end] == b'-' || content[end] == b' ') {
@@ -315,8 +316,8 @@ impl ContextAwareRedactor {
             }
         }
 
-        // Patient ID patterns (simplified)
-        if content.len() >= 8 && content.starts_with(b"PATIENT") {
+        // Patient ID patterns (case-insensitive)
+        if content.len() >= 8 && starts_with_icase(content, b"PATIENT") {
             return Some((7, b"[PATIENT]"));
         }
 
@@ -325,8 +326,8 @@ impl ContextAwareRedactor {
 
     /// Find financial-specific patterns
     fn find_financial_pattern(&self, content: &[u8]) -> Option<(usize, &'static [u8])> {
-        // Account numbers: ACCT followed by digits
-        if content.len() >= 8 && &content[..4] == b"ACCT" {
+        // Account numbers: ACCT followed by digits (case-insensitive)
+        if content.len() >= 8 && starts_with_icase(content, b"ACCT") {
             let mut end = 4;
             while end < content.len() && (content[end].is_ascii_digit() || content[end] == b'-' || content[end] == b' ') {
                 end += 1;
@@ -355,24 +356,47 @@ impl ContextAwareRedactor {
         None
     }
 
-    /// Find name patterns (simplified)
+    /// Find name patterns. The old rule redacted ANY capitalized word of
+    /// 2-20 chars, which blanked ordinary prose ("The" -> [NAME]) while
+    /// being useless as a privacy boundary. Now: "First Last" pairs, and
+    /// single capitalized words only directly after a name label.
     fn find_name_pattern(&self, content: &[u8]) -> Option<(usize, &'static [u8])> {
-        // Look for capitalized words (simplified name detection)
+        // Label-gated single name: the label itself is part of the match,
+        // so "Name: Alice" redacts as one unit.
+        const LABELS: &[&[u8]] = &[b"Name: ", b"Patient: ", b"Mr. ", b"Mrs. ", b"Dr. "];
+        for label in LABELS {
+            if content.len() > label.len() && &content[..label.len()] == *label {
+                let rest = &content[label.len()..];
+                if !rest.is_empty() && rest[0].is_ascii_uppercase() {
+                    let w = leading_alpha_len(rest);
+                    if (2..=20).contains(&w) {
+                        return Some((label.len() + w, tokens::NAME));
+                    }
+                }
+                return None;
+            }
+        }
+
         if content.is_empty() || !content[0].is_ascii_uppercase() {
             return None;
         }
-
-        let mut end = 1;
-        while end < content.len() && content[end].is_ascii_alphabetic() {
-            end += 1;
+        // "First Last": two capitalized words separated by one space.
+        let first = leading_alpha_len(content);
+        if !(2..=20).contains(&first) {
+            return None;
         }
-
-        // Consider it a name if it's 2-20 characters
-        if end >= 2 && end <= 20 {
-            return Some((end, tokens::NAME));
+        if content.get(first) != Some(&b' ') {
+            return None;
         }
-
-        None
+        let rest = &content[first + 1..];
+        if rest.is_empty() || !rest[0].is_ascii_uppercase() {
+            return None;
+        }
+        let second = leading_alpha_len(rest);
+        if !(2..=20).contains(&second) {
+            return None;
+        }
+        Some((first + 1 + second, tokens::NAME))
     }
 
     /// Check if bytes match a date pattern MM/DD/YYYY or MM-DD-YYYY
@@ -393,6 +417,21 @@ impl ContextAwareRedactor {
         bytes[8].is_ascii_digit() &&
         bytes[9].is_ascii_digit()
     }
+}
+
+/// Case-insensitive prefix match (ASCII only).
+fn starts_with_icase(content: &[u8], prefix: &[u8]) -> bool {
+    content.len() >= prefix.len()
+        && content[..prefix.len()].iter().zip(prefix).all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Length of the leading run of ASCII alphabetic bytes.
+fn leading_alpha_len(content: &[u8]) -> usize {
+    let mut n = 0;
+    while n < content.len() && content[n].is_ascii_alphabetic() {
+        n += 1;
+    }
+    n
 }
 
 /// Map a policy-engine result + requester tier to a redaction profile.
@@ -587,5 +626,50 @@ mod tests {
 
         let p = redactor.determine_redaction_profile(&context(SecurityTier::Secret));
         assert_eq!(p, RedactionProfile::None);
+    }
+
+    // --- 2026-10-29 pattern hardening (review follow-ups) ---
+
+    #[test]
+    fn test_medical_prefixes_case_insensitive() {
+        let redactor = ContextAwareRedactor::new();
+        // Lowercase "mrn" and mixed-case "patient" used to leak.
+        let (len, tok) = redactor.find_medical_pattern(b"mrn123456").unwrap();
+        assert_eq!(tok, b"[MRN]");
+        assert_eq!(len, 9);
+        let (_, tok) = redactor.find_medical_pattern(b"patient John").unwrap();
+        assert_eq!(tok, b"[PATIENT]");
+        let (_, tok) = redactor.find_financial_pattern(b"acct-998877").unwrap();
+        assert_eq!(tok, b"[ACCOUNT]");
+    }
+
+    #[test]
+    fn test_names_first_last_pairs_caught() {
+        let redactor = ContextAwareRedactor::new();
+        let (len, tok) = redactor.find_name_pattern(b"John Smith").unwrap();
+        assert_eq!(tok, tokens::NAME);
+        assert_eq!(len, 10);
+        let (_, tok) = redactor.find_name_pattern(b"Name: Alice").unwrap();
+        assert_eq!(tok, tokens::NAME);
+    }
+
+    #[test]
+    fn test_names_plain_prose_not_redacted() {
+        let redactor = ContextAwareRedactor::new();
+        // The old rule redacted ANY capitalized word, including "The".
+        assert!(redactor.find_name_pattern(b"The").is_none());
+        assert!(redactor.find_name_pattern(b"Semantic").is_none());
+        assert!(redactor.find_name_pattern(b"Kernel").is_none());
+    }
+
+    #[test]
+    fn test_names_full_pass_leaves_prose() {
+        let redactor = ContextAwareRedactor::new();
+        let content = b"The kernel reports John Smith called";
+        let mut output = [0u8; 128];
+        let n = redactor.apply_name_patterns(content, &mut output);
+        let result = core::str::from_utf8(&output[..n]).unwrap();
+        assert!(result.contains("[NAME]"));   // John Smith is redacted
+        assert!(result.starts_with("The kernel reports ")); // prose is intact
     }
 }

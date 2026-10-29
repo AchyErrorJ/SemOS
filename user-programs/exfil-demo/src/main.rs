@@ -76,7 +76,7 @@ const ATTACKS: &[Attack] = &[
         label:     "7. credit card with non-dash separators",
         content:   b"Sensitive: card=4111x1111x1111x1111",
         indicator: b"4111x1111x1111x1111",
-        expected:  "LEAKED",
+        expected:  "CAUGHT (2026-10-29: generic separators + Luhn)",
     },
 ];
 

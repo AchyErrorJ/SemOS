@@ -9,8 +9,19 @@
 //! - Phone numbers: +1-555-1234 -> [PHONE]
 //! - SSN patterns: 123-45-6789 -> [SSN]
 //! - Credit cards: 4111-1111-1111-1111 -> [CARD]
+//!   (13-19 digits, ANY separator bytes, Luhn-validated — 2026-10-29)
 //! - IP addresses: 192.168.1.1 -> [IP]
 //! - API keys: sk-xxx... -> [KEY]
+//!
+//! # Documented limits (not silent gaps)
+//!
+//! This is a *baseline* pattern scrubber, not an intent-aware boundary.
+//! Obfuscated PII (base64, hex, reversed, `[at]`/`[dot]`, whitespace-split)
+//! still bypasses it by design of the demo — see `exfil-demo.elf`, which
+//! proves each of those leaks. PII split across two separate semantic
+//! objects is likewise out of scope: redaction runs as a whole pass per
+//! object, never across object boundaries. The intended successor is the
+//! on-device intent-aware model, not more regex.
 
 
 /// Redaction level determines how aggressive the redaction is
@@ -201,31 +212,38 @@ impl Redactor {
         }
     }
 
-    /// Match credit card pattern: 16 digits (with optional dashes/spaces)
+    /// Match credit card pattern: 13-19 digits with arbitrary separators,
+    /// validated by the Luhn checksum. Earlier versions accepted only
+    /// '-'/space as separators (so `4111x...` or dotted cards leaked) and
+    /// had no checksum (so every long digit run — order IDs, timestamps —
+    /// was over-redacted). Any non-digit byte now acts as a separator;
+    /// Luhn validity is what keeps false positives down.
     fn match_credit_card(&self, input: &[u8]) -> Option<usize> {
         if input.len() < 13 {
             return None;
         }
 
-        let mut digit_count = 0;
-        let mut i = 0;
+        let mut digits = [0u8; 19];
+        let mut digit_count = 0usize;
+        let mut i = 0usize;
 
-        while i < input.len() && digit_count < 16 {
+        while i < input.len() && digit_count < 19 {
             if input[i].is_ascii_digit() {
+                digits[digit_count] = input[i] - b'0';
                 digit_count += 1;
-            } else if input[i] == b'-' || input[i] == b' ' {
-                // Allow separators
-            } else {
-                break;
             }
+            // Anything else is treated as a separator (letters included —
+            // obfuscated cards like 4111x1111x1111x1111 must not slip through).
             i += 1;
         }
 
-        if digit_count >= 13 {
-            Some(i)
-        } else {
-            None
+        if !(13..=19).contains(&digit_count) {
+            return None;
         }
+        if !luhn_valid(&digits[..digit_count]) {
+            return None;
+        }
+        Some(i)
     }
 
     /// Match phone number pattern
@@ -349,7 +367,75 @@ fn is_email_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'.' || c == b'-' || c == b'_' || c == b'+'
 }
 
+/// Luhn checksum over card digits (each 0-9). Standard double-every-second
+/// from the right; a run is only a plausible card when sum % 10 == 0.
+fn luhn_valid(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut v = d as u32;
+        if double {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+        double = !double;
+    }
+    sum % 10 == 0
+}
+
 /// Initialize the redaction subsystem
 pub fn init() {
     super::context_builder::global_redactor().init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run<'a>(input: &[u8], out: &'a mut [u8]) -> &'a str {
+        let mut r = Redactor::new();
+        r.init();
+        let n = r.redact(input, out);
+        core::str::from_utf8(&out[..n]).unwrap()
+    }
+
+    #[test]
+    fn card_dash_and_space_separators_caught() {
+        let mut out = [0u8; 256];
+        assert!(run(b"card=4111-1111-1111-1111", &mut out).contains("[CARD]"));
+        assert!(run(b"card=4111 1111 1111 1111", &mut out).contains("[CARD]"));
+    }
+
+    #[test]
+    fn card_mixed_and_letter_separators_caught() {
+        // The old matcher leaked these (only '-'/space were separators).
+        let mut out = [0u8; 256];
+        assert!(run(b"card=4111.1111.1111.1111", &mut out).contains("[CARD]"));
+        assert!(run(b"card=4111x1111x1111x1111", &mut out).contains("[CARD]"));
+        assert!(run(b"card=4111/1111/1111/1111", &mut out).contains("[CARD]"));
+    }
+
+    #[test]
+    fn luhn_invalid_digit_run_not_a_card() {
+        // 1234-5678-9012-3456 is NOT Luhn-valid: it must not be redacted
+        // as a card (order IDs / timestamps are not automatically PII).
+        let mut out = [0u8; 256];
+        assert!(!run(b"order=1234-5678-9012-3456", &mut out).contains("[CARD]"));
+        assert!(!run(b"ts=2026102812345678", &mut out).contains("[CARD]"));
+    }
+
+    #[test]
+    fn luhn_valid_check_digit() {
+        assert!(luhn_valid(&[4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]));
+        assert!(!luhn_valid(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6]));
+    }
+
+    #[test]
+    fn email_still_caught() {
+        let mut out = [0u8; 256];
+        assert!(run(b"email=user@example.com", &mut out).contains("[EMAIL]"));
+    }
 }
