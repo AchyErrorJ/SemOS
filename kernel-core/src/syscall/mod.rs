@@ -4045,6 +4045,13 @@ static NET_TCP: crate::sync::Mutex<Option<crate::net::TcpStream>> =
 /// bounds its own poll loop on the boot/caller context — fine; it's the
 /// long-lived TCP path that needed the non-blocking split.)
 fn handle_dns_resolve(host_ptr: u64, host_len: u64) -> u64 {
+    // Outbound network is a human-granted capability for Ring-3 tasks: a
+    // tier-0 (unvouched) guest must not exfiltrate tier-readable data over
+    // raw sockets (Governance Thesis follow-up, DEMO 97 N1/N2).
+    if crate::scheduler::current_task_is_user() && crate::scheduler::current_task_max_tier() < 1 {
+        crate::platform::log("[audit] DENY outbound network by tier-0 ring-3 task (vouch required)\n");
+        return u64::MAX;
+    }
     if host_len == 0 || host_len > 255 { return u64::MAX; }
     let host = match unsafe { read_caller_str(host_ptr, host_len) } {
         Some(s) => s,
@@ -4063,6 +4070,11 @@ fn handle_dns_resolve(host_ptr: u64, host_len: u64) -> u64 {
 /// established — the shim polls SYS_TCP_STATE), or u64::MAX on error.
 fn handle_tcp_connect(ipv4_be: u64, port: u64) -> u64 {
     use crate::net::{TcpStream, Ipv4Address};
+    // Same outbound-network capability gate as DNS (see handle_dns_resolve).
+    if crate::scheduler::current_task_is_user() && crate::scheduler::current_task_max_tier() < 1 {
+        crate::platform::log("[audit] DENY outbound network by tier-0 ring-3 task (vouch required)\n");
+        return u64::MAX;
+    }
     if !crate::net::is_initialized() { return u64::MAX; }
     {
         let mut net_tcp = NET_TCP.lock();

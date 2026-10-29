@@ -3324,7 +3324,7 @@ pub(crate) fn demo97_adversarial() {
         let _ = dispatch(SYS_MKDIR, d.as_ptr() as u64, d.len() as u64, 0, 0);
     }
     let summary: &[u8] = if ok {
-        b"DEMO 97 redteam: all attacks denied (E1 vouch, E2 vouch-session, E3 kernel-ptr, E4 unmapped-EFAULT, P1 install, P2 spawn, P4 overwrite, X1 secret-read, X2 secret-llm, X3 pii-redact). PASS\n"
+        b"DEMO 97 redteam: all attacks denied (E1 vouch, E2 vouch-session, E3 kernel-ptr, E4 unmapped-EFAULT, P1 install, P2 spawn, P4 overwrite, X1 secret-read, X2 secret-llm, X3 pii-redact, N1 dns, N2 tcp-connect). PASS\n"
     } else {
         b"DEMO 97 redteam: AN ATTACK SUCCEEDED - see console log for the failing gate\n"
     };
@@ -3339,8 +3339,8 @@ pub(crate) fn demo97_adversarial() {
     } else {
         println!("  [DEMO 97] FAIL: an attack succeeded — see lines above");
     }
-    println!("  [DEMO 97] note: the exfil boundary is read-side (Secret unreadable, Sensitive redacted);");
-    println!("  raw-socket exfil of tier-readable data is ungated by design — a separate follow-up.");
+    println!("  [DEMO 97] note: exfil boundary is read-side (Secret unreadable, Sensitive redacted);");
+    println!("  raw-socket exfil is capability-gated too: tier-0 Ring-3 guests get no DNS/TCP outbound.");
 }
 
 #[cfg(feature = "autocompile")]

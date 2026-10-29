@@ -3831,7 +3831,10 @@ pub(crate) fn net_demo() {
         return;
     }
     let path = "/bin/net-demo";
-    let pid = dispatch(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64, 0, 0);
+    // Tier 1 (Internal): outbound network is a capability now — tier-0
+    // guests are refused SYS_DNS_RESOLVE/SYS_TCP_CONNECT, and this demo
+    // deliberately exercises the granted side of that gate.
+    let pid = dispatch(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64, 1, 0);
     if pid == u64::MAX {
         println!("  [DEMO 36] FAIL: SYS_SPAWN({}) returned MAX", path);
         return;

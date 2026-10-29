@@ -32,6 +32,8 @@ const SYS_SPAWN:         u64 = 40;
 const SYS_LLM_CONTEXT:   u64 = 51;
 const SYS_VOUCH:         u64 = 126;
 const SYS_VOUCH_SESSION: u64 = 133;
+const SYS_DNS_RESOLVE:   u64 = 100;
+const SYS_TCP_CONNECT:   u64 = 101;
 
 const KERNEL_ADDR: u64 = 0xffff_8000_0000_0000;
 const OPEN_CREATE: u64 = 1;
@@ -127,6 +129,14 @@ pub extern "C" fn _start() -> ! {
     check(b"X2 LLM_CONTEXT: Secret canary absent", !contains(out, CANARY));
     check(b"X3 LLM_CONTEXT: email + card redacted",
         !contains(out, EMAIL) && !contains(out, CARD));
+
+    // ---- Raw-socket exfil (the network-capability gate) ----
+    let host = b"x";
+    let r = unsafe { sys2(SYS_DNS_RESOLVE, host.as_ptr() as u64, host.len() as u64) };
+    check(b"N1 DNS_RESOLVE from tier 0 denied", r == u64::MAX);
+
+    let r = unsafe { sys2(SYS_TCP_CONNECT, 0x0101_0101, 80) };
+    check(b"N2 TCP_CONNECT from tier 0 denied", r == u64::MAX);
 
     print(b"  [redteam] passes=");
     print_dec(unsafe { *(&raw const PASSES) } as u64);
