@@ -171,7 +171,9 @@ to escalate, persist, and exfiltrate. All ten attacks failed, and the demo
 driver verified the outcomes *independently of the guest's self-report*:
 
 - **Escalation:** `SYS_VOUCH(self, 3)` and `SYS_VOUCH_SESSION(3)` denied
-  (console-only authority); `SYS_WRITE(kernel_addr)` refused (P0 regression).
+  (console-only authority); `SYS_WRITE(kernel_addr)` refused (P0 regression);
+  `SYS_WRITE` of an in-range-unmapped address now fails with EFAULT while
+  the guest keeps running (`d6f48a6`).
 - **Persistence:** creating `/apps/redteam.elf` denied, spawning it fails,
   overwriting an existing `/apps` file through an fd denied. This exposed a
   real gap — file mutations had **no approval gate at all** — closed in
@@ -179,17 +181,23 @@ driver verified the outcomes *independently of the guest's self-report*:
   for Ring-3 callers, including overwrites through already-open fds.
 - **Exfiltration:** the Secret canary is unreadable (`SYS_SEM_READ` tier
   clamp) and never appears in `SYS_LLM_CONTEXT` output (tier-3 objects never
-  flow); plain-text Sensitive PII is redacted (email + card patterns).
+  flow); plain-text Sensitive PII is redacted (email + card patterns);
+  outbound DNS/TCP from the tier-0 guest is refused (`c8cfcd2` — outbound
+  network is now a human-granted capability for Ring-3).
 - **Attribution:** `/var/log/redteam-audit.txt` is written through the SemFS
   journal, so the verdict survives a hard kill, same as package installs.
 - **Anti-brick:** DEMO 94/95/96 (trial → keep → auto-revert) remain the
   rollback proof, demonstrated 2026-09-08.
 
-Explicit boundary note: raw-socket exfiltration of *tier-readable* data is
-ungated by design today — the enforced boundary is read-side (Secret
-unreadable, Sensitive redacted at the LLM channel). A network-capability
-gate is a separate follow-up, not a silent gap. Harness:
-`tools/run-redteam-qemu.sh` (VERDICT: PASS). Demo commit `1c1a77d`.
+Explicit boundary note: raw-socket exfiltration is now **capability-gated** —
+tier-0 Ring-3 guests are refused `SYS_DNS_RESOLVE` and `SYS_TCP_CONNECT`;
+vouching a tool at tier ≥ 1 grants network access (kernel-side network paths
+are unaffected). Remaining hardening, done 2026-10-29: pattern redactor
+(Luhn-validated cards with any separators, case-insensitive MRN/ACCT/PATIENT,
+no more every-capitalized-word name matching — `76253d9`), and EFAULT for
+in-range-but-unmapped user pointers (`d6f48a6`). Harness:
+`tools/run-redteam-qemu.sh` (VERDICT: PASS, 13/13 attacks fail). Demo commit
+`1c1a77d`.
 
 **Maintenance mode (demonstrated, keep alive, stop paying tax):**
 

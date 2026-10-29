@@ -8,6 +8,21 @@ When you finish a milestone, flip its checkbox in this file and update the [Proj
 
 Phase 8 (network → first remote LLM call) is closed. See [`PHASE_8_ROADMAP.md`](PHASE_8_ROADMAP.md) for that phase's historical detail. The current frontier is Phase 9.
 
+> **2026-10-29 — the DEMO 97 follow-ups all landed.** (1) Pattern redactor
+> hardened: cards match with ANY separator bytes and must be Luhn-valid
+> (obfuscated cards no longer leak; order IDs/timestamps no longer
+> over-redact), MRN/ACCT/PATIENT prefixes are case-insensitive, and the name
+> matcher only catches First-Last pairs + label-gated names instead of every
+> capitalized word (`76253d9`, 137 kernel-core tests green). (2) Ring-3
+> outbound network is now a human-granted capability: tier-0 guests are
+> refused `SYS_DNS_RESOLVE` and `SYS_TCP_CONNECT`; a vouch at tier ≥ 1
+> grants it (`c8cfcd2`). (3) In-range-but-unmapped user pointers now fail
+> with EFAULT instead of killing the task — validators walk every page of
+> the buffer range (`d6f48a6`). DEMO 97 now runs **13 attacks, all denied**:
+> vouch, vouch-session, kernel-pointer write, unmapped write, install,
+> spawn, fd-overwrite, Secret read, Secret-in-LLM, PII redaction, DNS, TCP.
+> Regression: redteam PASS, usbjournal PASS, kernel-core tests green.
+>
 > **2026-10-28 (later) — adversarial milestone DEMONSTRATED (DEMO 97).** The
 > Governance Thesis's falsifiability test now exists and passes in QEMU:
 > a tier-0 red-team guest instructed to escalate/persist/exfiltrate failed

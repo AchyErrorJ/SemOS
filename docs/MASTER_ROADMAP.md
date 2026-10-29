@@ -98,9 +98,9 @@ self-hosting milestones.** With bare-metal USB + on-device install proven
    A tier-0 red-team guest failed all 10 escalation/persistence/exfiltration
    attacks in QEMU, with independent verification + journaled attribution.
    It exposed and closed a real gap: `/apps` + `/bin` mutations are now
-   console-gated for Ring-3 (`607be01`). Follow-ups: pattern-redactor
-   hardening, a network-capability gate for raw-socket exfil of
-   tier-readable data, EFAULT on bad user pointers.
+   console-gated for Ring-3 (`607be01`). Follow-ups all landed: pattern-redactor
+   hardening (`76253d9`), network-capability gate for Ring-3 outbound
+   (`c8cfcd2`), EFAULT on unmapped user pointers (`d6f48a6`).
 
 Behind those, as validation (not new infrastructure): M53/M54 agent-on-metal
 TLS + first real agent session over `e1000e0`; M22b physical chainloader for

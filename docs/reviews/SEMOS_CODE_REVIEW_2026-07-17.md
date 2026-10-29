@@ -253,3 +253,17 @@ everywhere; (5) vendoring briefs index.
   closed. The thesis frontier is now the *adversarial milestone* (prove
   an instructed-to-escalate agent fails observably), with pattern-redactor
   hardening and vendoring-brief coverage as the remaining small items.
+- **2026-10-29 follow-up: the remaining items are done.** The adversarial
+  milestone itself passed (DEMO 97, `1c1a77d`) and its follow-ups landed:
+  pattern-redactor hardening — Luhn-validated cards with any separators,
+  case-insensitive MRN/ACCT/PATIENT, First-Last/label-gated name matching
+  (`76253d9`); EFAULT for in-range-but-unmapped user pointers — the
+  validators now walk every page of a Ring-3 buffer range and refuse
+  unmapped ones instead of killing the task (`d6f48a6`); outbound network
+  as a human-granted capability — tier-0 Ring-3 guests are refused
+  `SYS_DNS_RESOLVE` and `SYS_TCP_CONNECT` (`c8cfcd2`). DEMO 97 now runs
+  13 attacks, all denied in QEMU; 137 kernel-core tests green. What is
+  left: vendoring-brief coverage for `compiler/vendor` + `semos-rustc`
+  (low), and the 6-boot anti-brick harness needs `/tmp/SemOS-main` +
+  `~/qemu-root` fixtures that this machine lacks (DEMO 94/95/96 were
+  already demonstrated 2026-09-08).
