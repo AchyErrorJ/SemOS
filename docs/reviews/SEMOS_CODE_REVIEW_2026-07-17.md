@@ -267,3 +267,12 @@ everywhere; (5) vendoring briefs index.
   (low), and the 6-boot anti-brick harness needs `/tmp/SemOS-main` +
   `~/qemu-root` fixtures that this machine lacks (DEMO 94/95/96 were
   already demonstrated 2026-09-08).
+- **2026-10-29 follow-up (vendoring): the last item was already closed.**
+  `CRANELIFT_VENDORING_BRIEF.md` and `SEMOS_RUSTC_VENDORING_BRIEF.md` were
+  written 2026-07-18 (the day after this review) and each records the
+  upstream pin, license, local modifications, and an **Update policy**
+  section; `docs/VENDORING.md` indexes every vendored tree including the
+  iwlwifi blob, whose redistribution license (`LICENCE.iwlwifi_firmware`)
+  ships at the repo root next to the firmware. **All review findings and
+  all follow-ups are now closed.** The only remaining fixture gap is the
+  6-boot anti-brick harness, not a code or documentation issue.
