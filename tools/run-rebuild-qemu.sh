@@ -26,6 +26,10 @@ export LD_LIBRARY_PATH="$QEMUR/lib/x86_64-linux-gnu:$HOME/qemu-root/lib/x86_64-l
 QEMU="$QEMUR/bin/qemu-system-x86_64"
 OVMF_CODE="$HOME/qemu-root/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS=/tmp/OVMF_VARS_REBUILD.fd
+CPU_ARGS=(-cpu max)
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+  CPU_ARGS=(-enable-kvm -cpu host)
+fi
 
 for f in "$IMGA" "$IMGB" "$IMGSAB" "$OUTD/sysroot.img"; do
   [ -f "$f" ] || { echo "missing $f"; exit 1; }
@@ -39,7 +43,7 @@ boot() { # $1=boot-image $2=logfile $3=success-regex
   mkfifo /tmp/rb.in /tmp/rb.out
   cat /tmp/rb.out > "$2" &
   local catpid=$!
-  setsid nohup "$QEMU" -cpu max -m 2048 \
+  setsid nohup "$QEMU" "${CPU_ARGS[@]}" -m 2048 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$OVMF_VARS" \
     -drive format=raw,file="$1" \
