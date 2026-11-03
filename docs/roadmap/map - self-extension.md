@@ -144,7 +144,7 @@ The non-negotiable safety net — a self-modifying OS *will* produce a broken ke
 - [x] DEMO 94: candidate staged → hash-bound human vouch → trial boot → health gate → `rebuild keep` → PROMOTED
 - [x] DEMO 95: sabotage candidate (health gate deliberately fails) → next boot of the previous kernel sees the stale TRIAL → auto-REVERTED — the anti-brick proof
 - [x] DEMO 96: host-corrupted staged image → hash mismatch at `boot-next` → refused before any reboot
-- [ ] the chainloader itself (the boot switch is harness-performed in QEMU; making it physical on the T540p is the remaining piece)
+- [ ] the chainloader itself (the boot switch is harness-performed in QEMU; making it physical on the T540p is the remaining piece) — **design spec'd 2026-11-02: [`self-rebuild-chainloader.md`](../self-rebuild-chainloader.md)** (chainstub superset of the UEFI stub; SRBL v2 `trial_count` one-boot watchdog; ESP kernel file is the always-bootable fallback; DEMO 102 = harness stops choosing the boot image; anti-brick fixtures as host-side file tests)
 - Harness: `tools/run-rebuild-qemu.sh` (feature `rebuild-test`, six boots, VERDICT: PASS). SemFS journal log now bounded (32768 sectors) so slot regions are never journal traffic. `SEMOS_BUILD_TAG` env override in build.rs tags slot builds.
 
 ### M22c — Versioned state-migration blob + ABI versioning `[  ]`
