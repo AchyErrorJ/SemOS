@@ -189,28 +189,26 @@ const VIRTIO_BLK_S_OK:    u8 = 0;
 const _VIRTIO_BLK_S_IOERR: u8 = 1;
 const _VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
-/// Aligned scratch space for one in-flight request:
-///   - header  (struct BlkReqHeader)
-///   - data    (one sector — the user's buffer is copied into this so we
-///              don't depend on the user buffer's physical contiguity)
-///   - status  (one byte, written by the device)
+const MAX_IO_BYTES: usize = 1024 * 1024;
+
+/// Aligned scratch space for one in-flight request. The data buffer lives in
+/// statically allocated, physically contiguous memory so one descriptor can
+/// cover many sectors.
 #[repr(C, align(4096))]
 struct ReqScratch {
     header: BlkReqHeader,
     _pad1:  [u8; 4096 - core::mem::size_of::<BlkReqHeader>()],
-    data:   [u8; SECTOR_SIZE],
-    _pad2:  [u8; 4096 - SECTOR_SIZE],
+    data:   [u8; MAX_IO_BYTES],
     status: u8,
-    _pad3:  [u8; 4095],
+    _pad2:  [u8; 4095],
 }
 
 static mut REQ: ReqScratch = ReqScratch {
     header: BlkReqHeader { type_: 0, reserved: 0, sector: 0 },
     _pad1: [0; 4096 - core::mem::size_of::<BlkReqHeader>()],
-    data:  [0; SECTOR_SIZE],
-    _pad2: [0; 4096 - SECTOR_SIZE],
+    data:  [0; MAX_IO_BYTES],
     status: 0,
-    _pad3: [0; 4095],
+    _pad2: [0; 4095],
 };
 
 /// Cached physical addresses of the three sub-buffers in REQ. Computed
@@ -384,41 +382,66 @@ fn init_queue(io_base: u16) -> bool {
 // nightly-volatile and the layout is repr(C) with explicit padding).
 const fn memoffset_header() -> usize { 0 }
 const fn memoffset_data() -> usize { 4096 }
-const fn memoffset_status() -> usize { 4096 * 2 }
+const fn memoffset_status() -> usize { 4096 + MAX_IO_BYTES }
 
 // ============================================================================
-// I/O: read_sector / write_sector
+// I/O: single- and multi-sector synchronous requests
 // ============================================================================
+
+fn read_sectors(mut sector: u64, buf: &mut [u8]) -> bool {
+    if buf.len() < SECTOR_SIZE || buf.len() % SECTOR_SIZE != 0 {
+        return false;
+    }
+    for chunk in buf.chunks_mut(MAX_IO_BYTES) {
+        if !submit_and_wait(VIRTIO_BLK_T_IN, sector, chunk.len()) {
+            return false;
+        }
+        unsafe {
+            let req_base = &raw const REQ as *const u8;
+            let data = req_base.add(memoffset_data());
+            core::ptr::copy_nonoverlapping(data, chunk.as_mut_ptr(), chunk.len());
+        }
+        sector += (chunk.len() / SECTOR_SIZE) as u64;
+    }
+    true
+}
+
+fn write_sectors(mut sector: u64, buf: &[u8]) -> bool {
+    if buf.len() < SECTOR_SIZE || buf.len() % SECTOR_SIZE != 0 {
+        return false;
+    }
+    for chunk in buf.chunks(MAX_IO_BYTES) {
+        unsafe {
+            let req_base = &raw mut REQ as *mut u8;
+            let data = req_base.add(memoffset_data());
+            core::ptr::copy_nonoverlapping(chunk.as_ptr(), data, chunk.len());
+        }
+        if !submit_and_wait(VIRTIO_BLK_T_OUT, sector, chunk.len()) {
+            return false;
+        }
+        sector += (chunk.len() / SECTOR_SIZE) as u64;
+    }
+    true
+}
 
 /// Read one 512-byte sector into `buf[..512]`. Synchronous: blocks
 /// until the device finishes (polls `used.idx`). Returns false on
 /// device-reported error or driver-state error.
 pub fn read_sector(sector: u64, buf: &mut [u8]) -> bool {
     if buf.len() < SECTOR_SIZE { return false; }
-    if !submit_and_wait(VIRTIO_BLK_T_IN, sector) { return false; }
-    unsafe {
-        let req_base = &raw const REQ as *const u8;
-        let data = req_base.add(memoffset_data());
-        core::ptr::copy_nonoverlapping(data, buf.as_mut_ptr(), SECTOR_SIZE);
-    }
-    true
+    read_sectors(sector, &mut buf[..SECTOR_SIZE])
 }
 
 /// Write one 512-byte sector from `buf[..512]`. Synchronous.
 pub fn write_sector(sector: u64, buf: &[u8]) -> bool {
     if buf.len() < SECTOR_SIZE { return false; }
-    unsafe {
-        let req_base = &raw mut REQ as *mut u8;
-        let data = req_base.add(memoffset_data());
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), data, SECTOR_SIZE);
-    }
-    submit_and_wait(VIRTIO_BLK_T_OUT, sector)
+    write_sectors(sector, &buf[..SECTOR_SIZE])
 }
 
 /// Build a 3-descriptor chain (header / data / status), submit it, and
 /// poll for completion. Always uses descriptors 0, 1, 2 — only one
 /// request at a time.
-fn submit_and_wait(req_type: u32, sector: u64) -> bool {
+fn submit_and_wait(req_type: u32, sector: u64, data_len: usize) -> bool {
     if unsafe { IO_BASE == 0 || DESC_VIRT.is_null() } {
         return false;
     }
@@ -445,7 +468,7 @@ fn submit_and_wait(req_type: u32, sector: u64) -> bool {
             desc_flag::NEXT                       // device reads (write op)
         };
         (*desc.add(1)).addr  = DATA_PHYS;
-        (*desc.add(1)).len   = SECTOR_SIZE as u32;
+        (*desc.add(1)).len   = data_len as u32;
         (*desc.add(1)).flags = data_flags;
         (*desc.add(1)).next  = 2;
         // 2: status — write-only by device, end of chain
@@ -505,12 +528,11 @@ impl BlockDevice for VirtioBlock {
         if buf.len() < SECTOR_SIZE {
             return Err(DriverError::BufferTooSmall);
         }
-        let n = buf.len() / SECTOR_SIZE;
-        for i in 0..n {
-            let off = i * SECTOR_SIZE;
-            if !read_sector(block + i as u64, &mut buf[off..off + SECTOR_SIZE]) {
-                return Err(DriverError::IoError);
-            }
+        if buf.len() % SECTOR_SIZE != 0 {
+            return Err(DriverError::InvalidParameter);
+        }
+        if !read_sectors(block, buf) {
+            return Err(DriverError::IoError);
         }
         Ok(())
     }
@@ -519,12 +541,11 @@ impl BlockDevice for VirtioBlock {
         if buf.len() < SECTOR_SIZE {
             return Err(DriverError::BufferTooSmall);
         }
-        let n = buf.len() / SECTOR_SIZE;
-        for i in 0..n {
-            let off = i * SECTOR_SIZE;
-            if !write_sector(block + i as u64, &buf[off..off + SECTOR_SIZE]) {
-                return Err(DriverError::IoError);
-            }
+        if buf.len() % SECTOR_SIZE != 0 {
+            return Err(DriverError::InvalidParameter);
+        }
+        if !write_sectors(block, buf) {
+            return Err(DriverError::IoError);
         }
         Ok(())
     }

@@ -40,8 +40,7 @@ const SRBL_MAGIC: &[u8; 4] = b"SRBL";
 const SRBL_VERSION: u32 = 1;
 const SRBI_MAGIC: &[u8; 4] = b"SRBI";
 const SECTOR: usize = 512;
-/// Stage streaming chunk (1 MiB; read_blocks/write_blocks loop sectors
-/// internally — one virtqueue round trip per sector either way).
+/// Stage streaming chunk (1 MiB, matching virtio-blk's maximum request).
 const CHUNK: usize = 1024 * 1024;
 
 pub const SRBL_EMPTY: u8 = 0;
