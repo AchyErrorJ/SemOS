@@ -1,0 +1,25 @@
+[package]
+name = "semos-chainstub"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[[bin]]
+name = "semos-chainstub"
+path = "src/main.rs"
+
+[dependencies]
+bootloader_api = "=0.11.15"
+bootloader-boot-config = "=0.11.15"
+bootloader-x86_64-common = "=0.11.15"
+log = { version = "0.4", default-features = false }
+semos-srbl = { path = "../semos-srbl" }
+uefi = { version = "=0.20.0", default-features = false }
+x86_64 = "=0.15.2"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+strip = false

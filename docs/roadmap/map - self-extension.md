@@ -144,8 +144,9 @@ The non-negotiable safety net — a self-modifying OS *will* produce a broken ke
 - [x] DEMO 94: candidate staged → hash-bound human vouch → trial boot → health gate → `rebuild keep` → PROMOTED
 - [x] DEMO 95: sabotage candidate (health gate deliberately fails) → next boot of the previous kernel sees the stale TRIAL → auto-REVERTED — the anti-brick proof
 - [x] DEMO 96: host-corrupted staged image → hash mismatch at `boot-next` → refused before any reboot
-- [ ] the chainloader itself (the boot switch is harness-performed in QEMU; making it physical on the T540p is the remaining piece) — **design spec'd 2026-11-02: [`self-rebuild-chainloader.md`](../self-rebuild-chainloader.md)** (chainstub superset of the UEFI stub; SRBL v2 `trial_count` one-boot watchdog; ESP kernel file is the always-bootable fallback; DEMO 102 = harness stops choosing the boot image; anti-brick fixtures as host-side file tests)
-- Harness: `tools/run-rebuild-qemu.sh` (feature `rebuild-test`, six boots, VERDICT: PASS). SemFS journal log now bounded (32768 sectors) so slot regions are never journal traffic. `SEMOS_BUILD_TAG` env override in build.rs tags slot builds.
+- [x] physical chainloader implemented: `tools/chainstub` (UEFI PE), SRBL v2 independent A/B descriptors, pre-boot trial-attempt stamp, dead-trial exclusion, ESP fallback — **DEMO 102 six-boot QEMU PASS 2026-11-05** ([design](../self-rebuild-chainloader.md)); the harness never chooses the trial/LKG boot image
+- [x] T540p metal adoption VERIFIED 2026-11-10: `METAL-B` staged, trialed, marked HEALTHY by the production gate, human-promoted, and booted as LKG; `METAL-SAB` then failed its trial and the chainstub auto-REVERTED to slot-B `METAL-B` on the Kingston media
+- Harnesses: `tools/run-rebuild-qemu.sh` (M22a, DEMO 94/95/96), `tools/run-m22b-qemu.sh` (DEMO 102), and `tools/run-production-health-qemu.sh` (normal interactive health/promotion path). `tools/semos-srbl` host fixtures cover the decision table and record migration. `tools/write-m22b-dropzone.py` guards metal candidate delivery with an ELF check + SEMREG01 media validation. SemFS journal log is bounded (32768 sectors) so slot regions are never journal traffic.
 
 ### M22c — Versioned state-migration blob + ABI versioning `[  ]`
 - [ ] versioned `system-state` blob the old kernel writes / new kernel migrates

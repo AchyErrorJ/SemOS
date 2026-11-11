@@ -189,11 +189,12 @@ const VIRTIO_BLK_S_OK:    u8 = 0;
 const _VIRTIO_BLK_S_IOERR: u8 = 1;
 const _VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
-const MAX_IO_BYTES: usize = 1024 * 1024;
+// One header + up to 254 data pages + one status fills the 256-entry ring.
+const MAX_IO_BYTES: usize = 254 * 4096;
 
-/// Aligned scratch space for one in-flight request. The data buffer lives in
-/// statically allocated, physically contiguous memory so one descriptor can
-/// cover many sectors.
+/// Aligned scratch space for one in-flight request. Each data page gets its
+/// own DMA descriptor because virtual contiguity does not imply physical
+/// contiguity.
 #[repr(C, align(4096))]
 struct ReqScratch {
     header: BlkReqHeader,
@@ -388,20 +389,44 @@ const fn memoffset_status() -> usize { 4096 + MAX_IO_BYTES }
 // I/O: single- and multi-sector synchronous requests
 // ============================================================================
 
+fn dma_pages_mapped(len: usize) -> bool {
+    if len == 0 || len > MAX_IO_BYTES {
+        return false;
+    }
+    let virt = unsafe { &raw const REQ as u64 + memoffset_data() as u64 };
+    (0..len)
+        .step_by(4096)
+        .all(|off| crate::paging::walk_active_pml4(virt + off as u64).is_some())
+}
+
 fn read_sectors(mut sector: u64, buf: &mut [u8]) -> bool {
     if buf.len() < SECTOR_SIZE || buf.len() % SECTOR_SIZE != 0 {
         return false;
     }
     for chunk in buf.chunks_mut(MAX_IO_BYTES) {
-        if !submit_and_wait(VIRTIO_BLK_T_IN, sector, chunk.len()) {
-            return false;
+        if dma_pages_mapped(chunk.len()) {
+            if !submit_and_wait(VIRTIO_BLK_T_IN, sector, chunk.len()) {
+                return false;
+            }
+            unsafe {
+                let req_base = &raw const REQ as *const u8;
+                let data = req_base.add(memoffset_data());
+                core::ptr::copy_nonoverlapping(data, chunk.as_mut_ptr(), chunk.len());
+            }
+            sector += (chunk.len() / SECTOR_SIZE) as u64;
+        } else {
+            for piece in chunk.chunks_mut(SECTOR_SIZE) {
+                if !submit_and_wait(VIRTIO_BLK_T_IN, sector, piece.len()) {
+                    return false;
+                }
+                unsafe {
+                    let req_base = &raw const REQ as *const u8;
+                    let data = req_base.add(memoffset_data());
+                    core::ptr::copy_nonoverlapping(data, piece.as_mut_ptr(), piece.len());
+                }
+                sector += 1;
+            }
         }
-        unsafe {
-            let req_base = &raw const REQ as *const u8;
-            let data = req_base.add(memoffset_data());
-            core::ptr::copy_nonoverlapping(data, chunk.as_mut_ptr(), chunk.len());
-        }
-        sector += (chunk.len() / SECTOR_SIZE) as u64;
     }
     true
 }
@@ -411,15 +436,29 @@ fn write_sectors(mut sector: u64, buf: &[u8]) -> bool {
         return false;
     }
     for chunk in buf.chunks(MAX_IO_BYTES) {
-        unsafe {
-            let req_base = &raw mut REQ as *mut u8;
-            let data = req_base.add(memoffset_data());
-            core::ptr::copy_nonoverlapping(chunk.as_ptr(), data, chunk.len());
+        if dma_pages_mapped(chunk.len()) {
+            unsafe {
+                let req_base = &raw mut REQ as *mut u8;
+                let data = req_base.add(memoffset_data());
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), data, chunk.len());
+            }
+            if !submit_and_wait(VIRTIO_BLK_T_OUT, sector, chunk.len()) {
+                return false;
+            }
+            sector += (chunk.len() / SECTOR_SIZE) as u64;
+        } else {
+            for piece in chunk.chunks(SECTOR_SIZE) {
+                unsafe {
+                    let req_base = &raw mut REQ as *mut u8;
+                    let data = req_base.add(memoffset_data());
+                    core::ptr::copy_nonoverlapping(piece.as_ptr(), data, piece.len());
+                }
+                if !submit_and_wait(VIRTIO_BLK_T_OUT, sector, piece.len()) {
+                    return false;
+                }
+                sector += 1;
+            }
         }
-        if !submit_and_wait(VIRTIO_BLK_T_OUT, sector, chunk.len()) {
-            return false;
-        }
-        sector += (chunk.len() / SECTOR_SIZE) as u64;
     }
     true
 }
@@ -454,28 +493,37 @@ fn submit_and_wait(req_type: u32, sector: u64, data_len: usize) -> bool {
         REQ.header.sector = sector;
         REQ.status = 0xFF; // sentinel — will be 0/1/2 after device finishes
 
-        // Build the descriptor chain at indexes 0, 1, 2.
+        let pages = (data_len + 4095) / 4096;
+        if pages == 0 || pages > 254 {
+            return false;
+        }
+        let status_index = 1 + pages;
         let desc = DESC_VIRT;
-        // 0: header — read-only by device, chains to 1
         (*desc.add(0)).addr  = HEADER_PHYS;
         (*desc.add(0)).len   = core::mem::size_of::<BlkReqHeader>() as u32;
         (*desc.add(0)).flags = desc_flag::NEXT;
         (*desc.add(0)).next  = 1;
-        // 1: data — direction depends on op; chains to 2
         let data_flags = if req_type == VIRTIO_BLK_T_IN {
-            desc_flag::NEXT | desc_flag::WRITE  // device writes (read op)
+            desc_flag::NEXT | desc_flag::WRITE
         } else {
-            desc_flag::NEXT                       // device reads (write op)
+            desc_flag::NEXT
         };
-        (*desc.add(1)).addr  = DATA_PHYS;
-        (*desc.add(1)).len   = data_len as u32;
-        (*desc.add(1)).flags = data_flags;
-        (*desc.add(1)).next  = 2;
-        // 2: status — write-only by device, end of chain
-        (*desc.add(2)).addr  = STATUS_PHYS;
-        (*desc.add(2)).len   = 1;
-        (*desc.add(2)).flags = desc_flag::WRITE;
-        (*desc.add(2)).next  = 0;
+        let data_virt = &raw const REQ as u64 + memoffset_data() as u64;
+        for page in 0..pages {
+            let off = page * 4096;
+            let Some(phys) = crate::paging::walk_active_pml4(data_virt + off as u64) else {
+                return false;
+            };
+            let index = 1 + page;
+            (*desc.add(index)).addr = phys;
+            (*desc.add(index)).len = core::cmp::min(4096, data_len - off) as u32;
+            (*desc.add(index)).flags = data_flags;
+            (*desc.add(index)).next = (index + 1) as u16;
+        }
+        (*desc.add(status_index)).addr  = STATUS_PHYS;
+        (*desc.add(status_index)).len   = 1;
+        (*desc.add(status_index)).flags = desc_flag::WRITE;
+        (*desc.add(status_index)).next  = 0;
 
         // Add chain head (idx 0) to the avail ring at the next slot.
         let avail = AVAIL_VIRT;

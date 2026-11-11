@@ -47,6 +47,11 @@ pkg-test = ["autocompile"]
 # (stage / boot-next / keep); the harness plays the M22b loader by choosing
 # which UEFI image boots. Implies autocompile (health gate spawns sem-sh).
 rebuild-test = ["autocompile"]
+# `m22b-test`: DEMO 102 physical-chainloader feeder; uses strict ELF staging.
+m22b-test = ["rebuild-test"]
+# `production-health-test`: two-boot proof that the normal (non-rebuild-test)
+# health task marks a chainstub trial HEALTHY before the feeder types keep.
+production-health-test = ["autocompile"]
 # `rebuild-sabotage`: candidate build whose health gate deliberately fails
 # (DEMO 95 auto-revert proof). Build with SEMOS_BUILD_TAG=REBUILD-SAB.
 rebuild-sabotage = ["rebuild-test"]
@@ -112,6 +117,11 @@ bitflags = "2.4"
 
 # Shared kernel core (platform-independent)
 kernel-core = { path = "../kernel-core" }
+
+# Shared SRBL slot record (v1 read / v2 write) + chainloader decision table.
+# The kernel and the M22b chainstub both read/write these bytes; the shared
+# crate keeps the two code paths from drifting. no_std, no dependencies.
+semos-srbl = { path = "../tools/semos-srbl" }
 
 # TTF/OTF font parser (M7) — zero-allocation, no_std. We disable the std
 # default and rasterize glyph outlines ourselves into the M6 framebuffer.

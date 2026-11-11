@@ -35,6 +35,10 @@ for f in "$IMGA" "$IMGB" "$IMGSAB" "$OUTD/sysroot.img"; do
   [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 
+# Always start from a clean disk: a prior run ends in REVERTED and
+# make-rebuild-disk.py only creates the disk if absent, so a stale record
+# would make boot 1 see REVERTED and the feeder stage nothing.
+rm -f "$DISK"
 python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" "$IMGB" REBUILD-B || exit 1
 
 boot() { # $1=boot-image $2=logfile $3=success-regex

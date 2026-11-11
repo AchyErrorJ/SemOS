@@ -1,0 +1,16 @@
+[package]
+name = "semos-srbl"
+version = "0.1.0"
+edition = "2021"
+description = "SemOS self-rebuild slot record (SRBL) v1+v2, decision table, and the shared SHA-256/CRC-32. Consumed by the kernel (kernel-x86_64/src/rebuild.rs) and the M22b chainstub (tools/chainstub) — the two code paths must not drift apart."
+license = "MIT OR Apache-2.0"
+
+# Standalone crate (own workspace) like kernel-core and x86_64-runner.
+[workspace]
+
+[lib]
+name = "semos_srbl"
+path = "src/lib.rs"
+
+# Deliberately dependency-free: compiles clean for x86_64-unknown-none under
+# build-std, for x86_64-unknown-uefi, and for the host (cargo test).

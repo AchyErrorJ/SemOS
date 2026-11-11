@@ -1,8 +1,8 @@
 # M53 — Real-World TLS Validation (T540p, native Ethernet)
 
 **Prepared:** 2026-07-21
-**Status:** READY TO RUN — no code changes identified as required; this is a
-hardware validation pass over an already-wired path.
+**Status:** COMPLETE 2026-11-11 — DEMO 48 (keyless TLS) and DEMO 49 (keyed
+agent tool loop) both pass on the T540p over `e1000e0`.
 **Target:** Lenovo T540p, Intel I217-LM (`e1000e0`), same cable/router as the
 2026-07-21 Ethernet validation.
 **Depends on:** [`ETHERNET_T540P_VALIDATION_2026-07-20.md`](ETHERNET_T540P_VALIDATION_2026-07-20.md)
@@ -24,9 +24,8 @@ The TLS-to-Anthropic path was built and boot-tested against QEMU SLIRP (DEMO
 - The SPKI pin (`kernel-core/src/tls/spki_pin.rs`) targets the GTS `WE1`
   **intermediate**, valid through **2029-02-20** — not the leaf, so normal leaf
   cert rotation won't break it.
-- DEMO 48/49 already run automatically at boot whenever `net::is_initialized()`
-  is true (`kernel-x86_64/src/main.rs:1307-1328`) — no extra wiring needed to
-  trigger the test, just boot with the cable plugged in.
+- DEMO 48/49 run on demand with `selfdev 48` / `selfdev 49`; normal boots land
+  at the shell rather than running the full demo suite.
 
 What QEMU never exercised: a real internet path's RTT/jitter, real MTU/
 fragmentation behavior, and whatever edge cases Anthropic's edge (Cloudflare in
@@ -107,12 +106,39 @@ essentially satisfied by the same boot.
 
 ## Acceptance gate
 
-- [ ] DEMO 48 boots and prints `PASS` (TLS round-trip, HTTP 401, no key)
-- [ ] DEMO 49 (keyed) boots and prints `PASS` (full live Claude round-trip)
-- [ ] no `bad_desc`/timeout growth in `netinfo` across the exchange
-- [ ] result and representative boot log appended below
+- [x] DEMO 48 prints `PASS` (TLS round-trip, HTTP 401, no key)
+- [x] DEMO 49 (keyed) prints `PASS` (full live Claude round-trip)
+- [x] no `bad_desc`/timeout growth in `netinfo` across the exchange
+- [x] result and representative boot log appended below
 
 ## Result log
 
-_(append boot evidence here after each attempt, same discipline as the
-Ethernet validation doc)_
+2026-11-10 — T540p, `M53-A` trial on slot A, keyless default build. Ethernet
+DHCP lease `192.168.68.109/24`; `selfdev 48` connected over TLS and received
+881 bytes with HTTP 401:
+
+```text
+[DEMO 48] received 881 bytes, HTTP status 401
+[DEMO 48] PASS: agent request reached Anthropic over TLS — 401 (auth) as expected, no key
+```
+
+The trial was not promoted; `rebuild revert` returns to the `METAL-B` LKG for
+the keyed M54 candidate.
+
+
+2026-11-11 — T540p, `M54-B` trial on slot A, keyed default build using the
+refreshed `.kimi-key`. `selfdev 49` established a keep-alive TLS session,
+requested `read_file` on `/README`, received the 83-byte tool result, and
+returned a one-sentence summary:
+
+```text
+[DEMO 49] PASS: Claude requested tool 'read_file' with input {"path":"/README"}
+[DEMO 49] PASS: Claude summarized after the tool call:
+[DEMO 49]   "Semantic OS is a bare-metal x86_64 Rust kernel with a four-tier LLM security model."
+[DEMO 49] => M22: native agent loop works end-to-end against live Claude
+```
+
+`netinfo` after the exchange: link UP, 1000 Mb/s full duplex; TX `36/36` OK,
+zero drops and zero timeouts; RX `bad_desc=0`, `last_errors=0x00`. The
+production health gate also marked the trial HEALTHY. M54 was not promoted;
+`METAL-B` remains the LKG unless explicitly promoted by the user.

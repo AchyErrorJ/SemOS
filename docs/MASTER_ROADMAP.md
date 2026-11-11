@@ -102,10 +102,19 @@ self-hosting milestones.** With bare-metal USB + on-device install proven
    hardening (`76253d9`), network-capability gate for Ring-3 outbound
    (`c8cfcd2`), EFAULT on unmapped user pointers (`d6f48a6`).
 
-Behind those, as validation (not new infrastructure): M53/M54 agent-on-metal
-TLS + first real agent session over `e1000e0`; M22b physical chainloader for
-the self-rebuild capstone. Phone phases 16–18 and WiFi stay deferred per the
-thesis (exfiltration paths first, features second).
+M22b's physical chainloader is implemented and verified in QEMU and on the
+T540p: trial selection, production-health promotion, sabotage auto-revert,
+and unknown-version ESP fallback. On metal, `METAL-B` is the promoted LKG and
+`METAL-SAB` automatically reverted to it.
+
+M53/M54 are also metal-verified: keyless TLS returned the expected HTTP 401,
+and the keyed live agent completed a `read_file` tool call and summary over
+`e1000e0` with zero TX drops/timeouts and zero RX `bad_desc`.
+
+Next capstone work: M22a full on-device kernel build, then M22c versioned
+state/ABI migration and M22d human-gated agent-built kernel promotion.
+Phone phases 16–18 and WiFi stay deferred per the thesis
+(exfiltration paths first, features second).
 
 **Hardware status this week (T540 metal, commits `b8b308c`/`be70214`/`e12f106`):**
 Lynx Point xHCI fully up — all ports route + enable, devices enumerate, a

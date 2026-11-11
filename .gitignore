@@ -6,11 +6,13 @@ target/
 compiler/out/
 
 # QEMU runtime output
+/out/
 qemu-serial.log
 qemu-int.log
 qemu-out.log
 qemu-stderr.log
 *.img
+__pycache__/
 
 # Local Cargo scratch/cache used for sandboxed offline verification
 .cargo-local/
@@ -39,5 +41,5 @@ test_assert.rs
 .DS_Store
 Thumbs.db
 .anthropic-key
-.kimi-key
+.kimi-key*
 kimi-debug-session_*.zip

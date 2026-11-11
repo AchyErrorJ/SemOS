@@ -1,6 +1,8 @@
 # M22b — the physical chainloader (design, 2026-11-02)
 
-Status: SPECCED, not implemented. M22a machinery (slot state machine,
+Status: IMPLEMENTED, DEMO 102 QEMU-verified 2026-11-05 and T540p metal-verified
+2026-11-10 (METAL-B promoted; METAL-SAB automatically reverted to METAL-B).
+M22a machinery (slot state machine,
 hash-bound vouch, trial/health/keep/auto-revert) is shipped and QEMU-verified
 (DEMO 94/95/96/100). M22b makes the boot switch in self-rebuild-design.md §3
 real: instead of a harness — or firmware NVRAM, which SemOS cannot write
@@ -65,9 +67,12 @@ LBAs 8190/8191, keep the valid record, higher generation wins (the
 | PROMOTED | trial slot's *(now LKG)* |
 | REVERTED | 1 − `trial_slot` if non-empty, else ESP fallback |
 
-A region counts "non-empty" only if its recorded `image_len`/`image_sha256`
-(CRC-valid) match the bytes on disk — the same torn-write check M22a does,
-recomputed at boot.
+A region counts "non-empty" only when its own recorded length and SHA-256
+match the bytes on disk. SRBL v2 keeps the candidate descriptor at bytes
+34..74, the other slot's descriptor at bytes 75..115, `trial_count` at byte
+74, and CRC-32 at bytes 115..119. Thus a candidate and its LKG always have
+independent hashes; v1 migration leaves the other descriptor empty and falls
+back to the ESP rather than trusting unknown bytes.
 
 Invariants:
 
@@ -76,10 +81,9 @@ Invariants:
   kernel — lands on last-known-good, and last-known-good falls back to the
   ESP kernel file, which falls back to a 5-minute USB reflash (the threat
   model's stated worst case).
-- **The chainstub writes exactly one record state**: the TRIAL → REVERTED
-  auto-revert, and only that value. REVERTED is safe by definition (it points
-  at LKG), so a defect in the chainstub's writing logic cannot steer the
-  boot anywhere unintended. No other mutation, ever.
+- **The chainstub has exactly two mutations**: stamping a trial attempt and
+  TRIAL → REVERTED. A failed trial never appears in any fallback chain,
+  even when its bytes still hash-check.
 - The kernel-side stale-TRIAL flip (`boot_check()`) stays — belt and braces,
   and it covers harness/env drift.
 
@@ -88,20 +92,20 @@ Invariants:
 M22a's auto-revert worked because the **harness** chose to boot A after a
 failed trial. Physically, a failed trial only leaves `state = TRIAL` on disk
 — and "TRIAL" means "boot the trial slot", so vector 5 (a wedged kernel is
-never un-selected) would loop. The fix is one byte: v2 adds
-`u8 trial_count`. The trial kernel itself increments it in `boot_check()`
-(early — journal mounted, serial alive; the wedge happens later). The
-chainstub's rule above makes it a one-boot watchdog:
+never un-selected) would loop. The one-boot watchdog works as follows:
 
-- boot N: TRIAL, count 0 → chainstub boots the candidate.
+- boot N: TRIAL, count 0 → chainstub first persists count 1 in both record
+  copies, then boots the candidate. If that write fails, the candidate is
+  not booted: only the independently verified LKG or ESP is eligible.
 - candidate runs, health gate fails (or it wedges/panics): never writes
-  HEALTHY; count is already 1.
+  HEALTHY; the attempt was already persisted before it could execute.
 - boot N+1: TRIAL, count ≥ 1 → chainstub REVERTS and boots LKG.
 
-`stage` resets `trial_count = 0`. v1 records decode with `trial_count = 0`;
-`store_record()` writes v2 from the first write onward (the record already
-migrates under its own generation-wins/CRC discipline). Everything else about
-the record is unchanged — no new magic, no new LBAs.
+The kernel's `boot_check()` increment remains a belt-and-braces M22a path, so
+physical trials may show a count greater than one. `stage-kernel` resets the
+count to zero. v1 records decode with count zero and `store_record()` writes
+v2 from the first write onward under generation-wins/CRC discipline. No new
+magic or LBAs are introduced.
 
 ## 2. The chainstub
 
@@ -174,25 +178,24 @@ kernel file is the "A source" (fallback + factory default) in DEMO 102.
 
 ## 4. Kernel-side deltas (`rebuild.rs`)
 
-- **`srbl` v2 decode/encode**: +`trial_count` field (§1), v1→v2 migration on
-  first write, shared with the chainstub via `tools/semos-srbl/`.
-- **`stage`** (REBUILD_OP_STAGE): gain the `trial_count = 0` reset;
-  otherwise unchanged — it already does exactly the required thing:
-  stream drop-zone payload → inactive slot region, fixed LBAs, sha256 +
-  length → record (STAGED) with readback verify (the 1 MiB multi-sector
-  virtio path committed this session). The payload is now understood to be a
-  **kernel ELF** (the drop zone's SRBI tag must carry the build tag; staging
-  rejects a payload whose first bytes are not `0x7F "ELF"` — a cheap
-  guard against staging the wrong blob).
-- **`boot_check()`**: when recognizing itself as the trial (tag match),
-  `trial_count += 1` + store (record write is journal-disciplined as today).
-  Stale-TRIAL revert path unchanged.
-- **`status`**: print `trial_count` and, per §1, which slot the next boot
-  will use (the decision table is small enough to mirror in one helper both
-  `rebuild.rs` and the chainstub keep in sync — or expose
-  `fn next_boot_slot(rec) -> Slot` in `semos-srbl`).
-- `boot-next`, `keep`, `revert`, the vouch prompt, the audit lines, the
-  health gate: **unchanged**.
+- **`srbl` v2 decode/encode**: `trial_count` plus independent descriptors
+  for both slots, v1→v2 migration on first write, shared with the chainstub
+  via `tools/semos-srbl/`.
+- **`stage-kernel`** (REBUILD_OP_STAGE_KERNEL): strict M22b entry point —
+  reject non-ELF input, reset `trial_count`, preserve the running slot's
+  descriptor, and stream drop-zone payload → inactive slot with readback
+  verification. Legacy `stage` remains for M22a's whole-disk harness only.
+  VirtIO uses per-page DMA descriptors, since virtually contiguous BSS is
+  not necessarily physically contiguous.
+- **`boot_check()`**: retains the kernel-side watchdog increment and the
+  stale-TRIAL revert path. Normal interactive builds spawn a production
+  health task that checks the journal, the persistent `/tmp` namespace, and a
+  fenced shell spawn, then marks the trial HEALTHY; the user still runs
+  `rebuild keep` explicitly. The QEMU feeder uses the same health helper.
+- **`status`**: print `trial_count` and the shared `semos-srbl` decision
+  table's next boot source.
+- `boot-next`, `keep`, `revert`, the vouch prompt, and audit lines:
+  **unchanged**.
 
 ## 5. T540p metal integration
 
@@ -214,6 +217,20 @@ kernel file is the "A source" (fallback + factory default) in DEMO 102.
   TTY → power cycle → trial kernel boots → keep → power cycle → LKG boots.
   This is what makes the design doc's "phone-OTA model — feels like an app
   update, never bricks the machine" claim true on hardware.
+
+Guarded delivery uses `tools/write-m22b-dropzone.py`: it requires an ELF,
+a whole block device, and a valid `SEMREG01` registry at LBA 16 before any
+write. Substitute the confirmed Kingston device for `/dev/sdX`:
+
+```
+sudo python3 tools/write-m22b-dropzone.py /dev/sdX out/metal-b.elf METAL-B --dry-run
+sudo python3 tools/write-m22b-dropzone.py /dev/sdX out/metal-b.elf METAL-B --yes
+```
+
+The normal interactive health path is also covered by
+`tools/run-production-health-qemu.sh`: two chainstub boots, with the
+production task (not the test feeder) marking the candidate HEALTHY before
+`rebuild keep` promotes it.
 
 ## 6. Anti-brick fixtures (the open review tail)
 
@@ -247,29 +264,26 @@ qemu -drive image-a.img (ESP now holds the CHAINSTUB + REBUILD-A kernel file)
 The harness fabricates the disk host-side and answers gates; it **never
 selects** which kernel boots — that is the whole point of M22b:
 
-1. **boot 1** (chainstub, no record → ESP kernel, tag REBUILD-A): feeder
-   stages the candidate ELF (REBUILD-B) into the drop zone, runs
-   `rebuild stage` + `rebuild boot-next` (host answers 'y'). The kernel
-   prints its own tag — REBUILD-A — proving the chainstub fell back to the
-   ESP kernel on an empty record.
-2. **boot 2** (same image, chainstub reads record: TRIAL count 0 → slot B):
-   the booting kernel prints tag REBUILD-B — **[DEMO 102a] PASS: the
-   chainloader selected the trial from the record**. Kernel increments
-   `trial_count`, health gate → HEALTHY → `rebuild keep` → PROMOTED.
-3. **host**: stage a sabotage candidate (tag REBUILD-SAB, health gate
-   deliberately failing, M22a's `rebuild-sabotage` build) + `boot-next` 'y'.
-4. **boot 3** (chainstub: TRIAL count 0 → slot A, now the inactive slot):
-   REBUILD-SAB boots, health gate FAILS, stays TRIAL (kernel wrote count 1).
-5. **boot 4** (chainstub: TRIAL count ≥ 1 → **REVERT write** → boots slot
-   B = REBUILD-B, the LKG): kernel `boot_check()` sees the already-REVERTED
-   record — **[DEMO 102b] PASS: physical auto-revert, no harness
-   intervention, no human**.
+1. **boot 1** (no record → ESP REBUILD-A): feeder runs
+   `rebuild stage-kernel` for REBUILD-B and `rebuild boot-next` (host
+   answers 'y'), proving the empty-record ESP fallback.
+2. **boot 2** (TRIAL count 0): chainstub persists the attempt and boots
+   slot-B REBUILD-B — **[DEMO 102a] PASS**. Health gate → HEALTHY →
+   `rebuild keep` → PROMOTED.
+3. **boot 3** (PROMOTED B): feeder stages REBUILD-SAB into slot A and arms
+   its trial.
+4. **boot 4** (TRIAL count 0): chainstub stamps and boots REBUILD-SAB; its
+   health gate deliberately FAILS.
+5. **boot 5** (TRIAL count ≥ 1): chainstub writes REVERTED and boots the
+   independently hash-verified LKG slot B — **[DEMO 102b] PASS**, with no
+   harness image selection or human intervention.
+6. **boot 6** (both record copies changed to unknown format v3): chainstub
+   chooses the ESP kernel and the harness stops before the kernel feeder;
+   both on-disk records must be byte-identical to their pre-boot contents.
 
-Plus fixture h as a 5th boot (unknown format → ESP fallback) if the day
-cooperates. DEMO 94/95/96 remain as M22a's machine-validation; DEMO 102
-supersedes them *as the boot-switch proof* and is what "capstone" means: the
-OS picked its own next kernel off the wire, and when the kernel was broken,
-the OS picked the good one back.
+DEMO 94/95/96 remain as M22a's machine-validation; DEMO 102 supersedes them
+as the boot-switch proof: the OS picked its own next kernel off the wire,
+and when the kernel was broken, the OS picked the good one back.
 
 ## 8. Order of work
 
@@ -281,8 +295,8 @@ the OS picked the good one back.
    stub stage-2.
 4. `tools/make-m22b-image.py` — runner UEFI img with the ESP stub PE swapped
    for the chainstub, `kernel-x86_64` file = the A source kernel.
-5. DEMO 102 harness (`run-m22b-qemu.sh`, five boots) → PASS. This also
-   regression-proves the multi-sector virtio path on the new boot chain.
+5. DEMO 102 harness (`run-m22b-qemu.sh`, six boots) → PASS. This also
+   regression-proves per-page VirtIO DMA on the new boot chain.
 6. CI file fixtures (§6) + QEMU fixture boots.
 7. Metal: `build-and-flash.sh --full` chainstub install + adoption flow (§5);
    on-hardware DEMO with the stick.

@@ -1,11 +1,36 @@
-//! M22a self-rebuild machinery (docs/self-rebuild-design.md): SRBL slot
-//! record, candidate staging, hash-bound human vouch, trial/health/keep/
-//! revert state machine. Auto-revert is the default failure direction;
-//! promotion is the only transition that requires a human.
+//! M22a self-rebuild machinery (docs/self-rebuild-design.md) + the M22b
+//! record format / chainloader decision (docs/self-rebuild-chainloader.md):
+//! SRBL slot record, candidate staging, hash-bound human vouch, and the
+//! trial/health/keep/revert state machine. Auto-revert is the default
+//! failure direction; promotion is the only transition that requires a human.
 //!
-//! Disk layout on the persistence disk (virtio0 in QEMU, SemOS-media usb0
-//! on bare metal — `persist_disk()` in main.rs; all fixed compile-time
-//! LBAs — no write-target arithmetic anywhere, closing threat vector 4):
+//! ## The shared crate
+//!
+//! The on-disk record — layout, the fixed LBAs, the v1/v2 encode/decode with
+//! CRC, and the "higher generation wins" copy pick — lives in the shared
+//! no_std crate `semos-srbl`, and so does the chainloader [decide] table. The
+//! M22b chainstub reads the *same bytes* at boot; keeping the record and the
+//! decision in one crate is what stops the two code paths from drifting. This
+//! module is the kernel-side state machine on top of it: it reads/writes the
+//! record through `persist_disk()`, drives the `rebuild` command surface, and
+//! stamps `trial_count` (the one-boot watchdog the chainstub consumes at the
+//! next boot — chainloader §1/§4).
+//!
+//! Record format: M22a wrote **v1** (CRC over `b[0..74]` at 74..78). Every
+//! write this module makes is **v2** (`trial_count` at byte 74, independent
+//! descriptors for both slots, CRC over `b[0..115]` at 115..119). v1 records
+//! still decode with `trial_count = 0` and an empty other-slot descriptor, so
+//! disks written by an M22a kernel keep working until their first rewrite.
+//! Unknown format versions decode to `None` — read-only,
+//! never "repaired" (chainloader §6 fixture h).
+//!
+//! `SRBL_*` state constants re-export the crate values under the M22a names
+//! main.rs and the harness logs already speak; `JOURNAL_LOG_CAP` the same.
+//!
+//! ## Disk layout on the persistence disk
+//! (virtio0 in QEMU, SemOS-media usb0 on bare metal — `persist_disk()` in
+//! main.rs; all fixed compile-time LBAs — no write-target arithmetic anywhere,
+//! closing threat vector 4):
 //!
 //! ```text
 //!   LBA 16              semos-pkg registry mirror (SEMREG01, M43/M44)
@@ -14,117 +39,44 @@
 //!                       regions above are never journal traffic)
 //!   LBA 262144..524288  slot A image region (128 MiB)
 //!   LBA 524288..786432  slot B image region (128 MiB)
-//!   LBA 786432..1048576 drop zone: [4B "SRBI"][u64 len][16B tag][payload]
+//!   LBA 786432..1048576 drop zone: [4B "SRBI"][4B pad][u64 len][16B tag]
 //!                       (LAST 128 MiB — a drop zone between journal and
 //!                       slots once overran into slot A and corrupted a
 //!                       staged image; keep the three big regions disjoint)
 //! ```
 
-use kernel_core::crypto::sha256::Sha256;
-use kernel_core::semantic::journal::crc32;
+// Re-exported for main.rs / the rebuild-test feeder's existing vocabulary.
+pub use semos_srbl::JOURNAL_LOG_CAP;
+use semos_srbl::{
+    decide, pick_record, slot_base, state_name, BootSource, RegionRead, Sha256, SlotRecord,
+    STATE_EMPTY, STATE_HEALTHY, STATE_PROMOTED, STATE_REVERTED, STATE_STAGED, STATE_TRIAL,
+    DROP_ZONE_LBA, SECTOR, SLOT_CAPACITY_SECTORS, SLOT_RECORD_LBA_A, SLOT_RECORD_LBA_B,
+};
 
-// ---------------------------------------------------------------------------
-// Fixed LBAs and record layout
-// ---------------------------------------------------------------------------
+// M22a log/feeder vocabulary — the same bytes, the established names.
+pub const SRBL_EMPTY: u8 = STATE_EMPTY;
+pub const SRBL_STAGED: u8 = STATE_STAGED;
+pub const SRBL_TRIAL: u8 = STATE_TRIAL;
+pub const SRBL_HEALTHY: u8 = STATE_HEALTHY;
+pub const SRBL_PROMOTED: u8 = STATE_PROMOTED;
+pub const SRBL_REVERTED: u8 = STATE_REVERTED;
 
-pub const SLOT_RECORD_LBA_A: u64 = 8190;
-pub const SLOT_RECORD_LBA_B: u64 = 8191;
-pub const DROP_ZONE_LBA: u64 = 786432;
-pub const SLOT_A_BASE: u64 = 262144;
-pub const SLOT_B_BASE: u64 = 524288;
-pub const SLOT_CAPACITY_SECTORS: u64 = 262144; // 128 MiB per slot
-/// SemFS journal must stay below the drop zone: cap its log at 16 MiB.
-pub const JOURNAL_LOG_CAP: u64 = 32768;
-
-const SRBL_MAGIC: &[u8; 4] = b"SRBL";
-const SRBL_VERSION: u32 = 1;
-const SRBI_MAGIC: &[u8; 4] = b"SRBI";
-const SECTOR: usize = 512;
-/// Stage streaming chunk (1 MiB, matching virtio-blk's maximum request).
+/// Stage streaming chunk; virtio-blk splits it into per-page DMA descriptors.
 const CHUNK: usize = 1024 * 1024;
+/// Drop-zone header magic (`make-rebuild-disk.py` writes it).
+const SRBI_MAGIC: &[u8; 4] = b"SRBI";
+/// ELF magic — M22b slot payloads are kernel ELFs (chainloader §4).
+const ELF_MAGIC: [u8; 4] = *b"\x7FELF";
 
-pub const SRBL_EMPTY: u8 = 0;
-pub const SRBL_STAGED: u8 = 1;
-pub const SRBL_TRIAL: u8 = 2;
-pub const SRBL_HEALTHY: u8 = 3;
-pub const SRBL_PROMOTED: u8 = 4;
-pub const SRBL_REVERTED: u8 = 5;
-
-fn state_name(s: u8) -> &'static str {
-    match s {
-        SRBL_EMPTY => "EMPTY",
-        SRBL_STAGED => "STAGED",
-        SRBL_TRIAL => "TRIAL",
-        SRBL_HEALTHY => "HEALTHY",
-        SRBL_PROMOTED => "PROMOTED",
-        SRBL_REVERTED => "REVERTED",
-        _ => "?",
-    }
-}
-
-/// Parsed slot record.
-#[derive(Clone)]
-pub struct SlotRecord {
-    pub generation: u64,
-    pub state: u8,
-    /// Which slot region holds the candidate (0 = A, 1 = B).
-    pub trial_slot: u8,
-    /// Build tag of the candidate (16 bytes, zero-padded).
-    pub trial_tag: [u8; 16],
-    pub image_len: u64,
-    pub image_sha256: [u8; 32],
-}
-
-impl SlotRecord {
-    fn empty() -> Self {
-        SlotRecord {
-            generation: 0,
-            state: SRBL_EMPTY,
-            trial_slot: 0,
-            trial_tag: [0; 16],
-            image_len: 0,
-            image_sha256: [0; 32],
-        }
-    }
-
-    fn encode(&self) -> [u8; SECTOR] {
-        let mut b = [0u8; SECTOR];
-        b[0..4].copy_from_slice(SRBL_MAGIC);
-        b[4..8].copy_from_slice(&SRBL_VERSION.to_le_bytes());
-        b[8..16].copy_from_slice(&self.generation.to_le_bytes());
-        b[16] = self.state;
-        b[17] = self.trial_slot;
-        b[18..34].copy_from_slice(&self.trial_tag);
-        b[34..42].copy_from_slice(&self.image_len.to_le_bytes());
-        b[42..74].copy_from_slice(&self.image_sha256);
-        let c = crc32(&b[0..74]);
-        b[74..78].copy_from_slice(&c.to_le_bytes());
-        b
-    }
-
-    fn decode(b: &[u8; SECTOR]) -> Option<Self> {
-        if &b[0..4] != SRBL_MAGIC {
-            return None;
-        }
-        if u32::from_le_bytes(b[4..8].try_into().ok()?) != SRBL_VERSION {
-            return None; // unknown format: read-only, never "repair"
-        }
-        let stored = u32::from_le_bytes(b[74..78].try_into().ok()?);
-        if crc32(&b[0..74]) != stored {
-            return None;
-        }
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&b[18..34]);
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&b[42..74]);
-        Some(SlotRecord {
-            generation: u64::from_le_bytes(b[8..16].try_into().ok()?),
-            state: b[16],
-            trial_slot: b[17],
-            trial_tag: tag,
-            image_len: u64::from_le_bytes(b[34..42].try_into().ok()?),
-            image_sha256: hash,
-        })
+/// Status-time liveness stub: assume every recorded region is live. A full
+/// liveness check (re-read + re-hash, up to 128 MiB) belongs at
+/// stage/boot-next, not at a `rebuild status`; this only feeds the shared
+/// chainloader table so `status` can predict which boot source the next boot
+/// targets (decide is pure — it never writes the record).
+struct RegionsAssumedLive;
+impl RegionRead for RegionsAssumedLive {
+    fn region_ready(&mut self, _slot: u8, _image: semos_srbl::SlotImage) -> bool {
+        true
     }
 }
 
@@ -136,35 +88,28 @@ fn dev() -> Option<&'static dyn kernel_core::drivers::BlockDevice> {
     crate::persist_disk()
 }
 
+/// Decode one LBA's copy; `None` on read error or a bad/unknown record.
+fn read_copy(d: &dyn kernel_core::drivers::BlockDevice, lba: u64) -> Option<SlotRecord> {
+    let mut sec = [0u8; SECTOR];
+    d.read_blocks(lba, &mut sec).ok()?;
+    SlotRecord::decode(&sec)
+}
+
 /// Read both SRBL copies; the valid one with the higher generation wins.
-/// None when both are absent/corrupt/unknown-version (never auto-format:
-/// a missing record just means "no self-rebuild in progress").
+/// `None` when both are absent / corrupt / unknown-version (never
+/// auto-format: a missing record just means "no self-rebuild in progress").
 pub fn load_record() -> Option<SlotRecord> {
     let d = dev()?;
-    let mut best: Option<SlotRecord> = None;
-    for lba in [SLOT_RECORD_LBA_A, SLOT_RECORD_LBA_B] {
-        let mut sec = [0u8; SECTOR];
-        if d.read_blocks(lba, &mut sec).is_err() {
-            continue;
-        }
-        if let Some(r) = SlotRecord::decode(&sec) {
-            let better = match &best {
-                Some(b) => r.generation > b.generation,
-                None => true,
-            };
-            if better {
-                best = Some(r);
-            }
-        }
-    }
-    best
+    pick_record(read_copy(d, SLOT_RECORD_LBA_A), read_copy(d, SLOT_RECORD_LBA_B))
 }
 
 /// Persist a record: bump the generation, write copy A then copy B. A power
 /// cut between the two leaves the older copy intact — generation decides.
+/// Emits format **v2** (the crate's `encode`), migrating any v1 record in
+/// place on its first rewrite.
 fn store_record(rec: &SlotRecord) -> bool {
     let Some(d) = dev() else { return false };
-    let mut next = rec.clone();
+    let mut next = *rec;
     next.generation = next.generation.wrapping_add(1);
     let sec = next.encode();
     if d.write_blocks(SLOT_RECORD_LBA_A, &sec).is_err() {
@@ -187,11 +132,15 @@ pub fn trial_active() -> bool {
     TRIAL_ACTIVE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Called from boot after the SemFS journal mount. If the record says a
-/// trial is armed: when OUR build tag matches, we're the candidate —
-/// arm the health gate; when it doesn't, the previous trial never reached
-/// HEALTHY on this machine, so last-known-good is running and the record
-/// flips to REVERTED. Auto-revert is the default direction.
+/// Called from boot after the SemFS journal mount. If the record says a trial
+/// is armed: when OUR build tag matches, we are the candidate — arm the health
+/// gate **and stamp the one-boot watchdog** (`trial_count += 1`, chainloader
+/// §4); the chainstub sees `trial_count >= 1` at the next boot and auto-reverts
+/// if we never reached HEALTHY. When the tag does NOT match, the previous
+/// trial never reached HEALTHY on this machine, so last-known-good is running
+/// and the record flips to REVERTED (belt-and-braces next to the chainstub's
+/// rule — this path also covers harness / env drift). Auto-revert is the
+/// default direction.
 pub fn boot_check() {
     let Some(rec) = load_record() else { return };
     if rec.state != SRBL_TRIAL {
@@ -202,12 +151,24 @@ pub fn boot_check() {
     if rec.trial_tag[..tag_len] == my_tag[..tag_len]
         && (tag_len == 16 || rec.trial_tag[tag_len] == 0)
     {
+        // I am the candidate. Stamp the watchdog BEFORE the health gate, while
+        // serial + journal are alive — the wedge this guards against happens
+        // later. Best-effort persist (journal-disciplined, as every write here):
+        // a failed stamp is logged; the chainstub remains the primary revert
+        // path and the stale-TRIAL path below still catches a tag mismatch.
+        let mut r = rec.clone();
+        r.trial_count = r.trial_count.wrapping_add(1);
+        let stamped = store_record(&r);
         TRIAL_ACTIVE.store(true, core::sync::atomic::Ordering::Relaxed);
         crate::println!(
-            "[rebuild] TRIAL boot: I am the candidate (slot {}, tag {})",
+            "[rebuild] TRIAL boot: I am the candidate (slot {}, tag {}, trial_count now {})",
             rec.trial_slot,
-            crate::SEMOS_BUILD_TAG
+            crate::SEMOS_BUILD_TAG,
+            r.trial_count
         );
+        if !stamped {
+            crate::println!("[rebuild] WARN: trial_count stamp failed to persist");
+        }
     } else {
         let mut r = rec.clone();
         r.state = SRBL_REVERTED;
@@ -219,13 +180,14 @@ pub fn boot_check() {
     }
 }
 
-/// Current record state (for the test feeder). None = no record / no disk.
+/// Current record state (for the test feeder). `None` = no record / no disk.
 pub fn current_state() -> Option<u8> {
     load_record().map(|r| r.state)
 }
 
-/// Health gate passed: TRIAL -> HEALTHY. Internal (kernel task) path —
-/// not a syscall; only the trial kernel itself can mark itself healthy.
+/// Health gate passed: TRIAL -> HEALTHY. Internal (kernel task) path — not a
+/// syscall; only the trial kernel itself can mark itself healthy.
+/// `trial_count` is left untouched (it is the watchdog's clock, not a state).
 pub fn mark_healthy() {
     let Some(mut rec) = load_record() else { return };
     if rec.state != SRBL_TRIAL {
@@ -241,13 +203,9 @@ pub fn mark_healthy() {
 // Staging
 // ---------------------------------------------------------------------------
 
-fn slot_base(slot: u8) -> u64 {
-    if slot == 0 { SLOT_A_BASE } else { SLOT_B_BASE }
-}
-
 /// Which slot we are running from, inferred from the record (see design §3:
 /// the initial image is conventionally slot A; the trial/promoted slot is
-/// trial_slot; a stale TRIAL means we're the OTHER slot).
+/// `trial_slot`; a stale TRIAL means we're the OTHER slot).
 fn running_slot(rec: Option<&SlotRecord>) -> u8 {
     match rec {
         Some(r) => match r.state {
@@ -287,16 +245,18 @@ pub const REBUILD_OP_STAGE: u64 = 2;
 pub const REBUILD_OP_BOOT_NEXT: u64 = 3;
 pub const REBUILD_OP_KEEP: u64 = 4;
 pub const REBUILD_OP_REVERT: u64 = 5;
+pub const REBUILD_OP_STAGE_KERNEL: u64 = 6;
 
 fn print_status() {
     match load_record() {
         None => crate::println!("rebuild: no slot record (no self-rebuild in progress)"),
         Some(r) => {
             crate::println!(
-                "rebuild: state={} generation={} trial_slot={} image_len={}",
+                "rebuild: state={} generation={} trial_slot={} trial_count={} image_len={}",
                 state_name(r.state),
                 r.generation,
                 r.trial_slot,
+                r.trial_count,
                 r.image_len
             );
             crate::print!("rebuild: candidate sha256 = ");
@@ -309,13 +269,26 @@ fn print_status() {
                 running_slot(Some(&r)),
                 if trial_active() { "TRIAL candidate" } else { "last-known-good" }
             );
+            // M22b: predict the next boot via the shared chainloader table.
+            // Regions are assumed live at status time (decide never writes).
+            let d = decide(Some(&r), &mut RegionsAssumedLive);
+            match d.source {
+                BootSource::Slot(s) => {
+                    crate::println!("rebuild: next boot -> slot {} ({})", s, d.why)
+                }
+                BootSource::Esp => {
+                    crate::println!("rebuild: next boot -> ESP kernel file ({})", d.why)
+                }
+            }
         }
     }
 }
 
 /// Stage the drop-zone payload into the inactive slot region, hashing as we
-/// go; record -> STAGED with the hash bound. Streaming, no giant buffers.
-fn do_stage() -> u64 {
+/// go; record -> STAGED with the hash bound and the watchdog reset
+/// (`trial_count = 0`, chainloader §4 — a fresh candidate gets its own
+/// one-boot budget). Streaming, no giant buffers.
+fn do_stage(kernel_only: bool) -> u64 {
     let Some(d) = dev() else {
         crate::println!("rebuild: stage: no persistence disk (virtio0/usb0)");
         return u64::MAX;
@@ -336,24 +309,44 @@ fn do_stage() -> u64 {
         );
         return u64::MAX;
     }
+
+    let mut payload_head = [0u8; SECTOR];
+    let elf = len >= 4
+        && d.read_blocks(DROP_ZONE_LBA + 1, &mut payload_head).is_ok()
+        && payload_head[0..4] == ELF_MAGIC;
+    if kernel_only && !elf {
+        crate::println!("rebuild: stage-kernel: payload is not a kernel ELF — refused");
+        return u64::MAX;
+    }
+    if !kernel_only && !elf {
+        crate::println!("rebuild: stage: NOTE: legacy whole-image payload (not an ELF)");
+    }
+
     let rec = load_record();
-    let target = 1 - running_slot(rec.as_ref());
+    let running = running_slot(rec.as_ref());
+    let target = 1 - running;
+    let previous = rec
+        .as_ref()
+        .and_then(|r| r.slot_image(running))
+        .unwrap_or_else(semos_srbl::SlotImage::empty);
     crate::println!(
         "rebuild: staging {} bytes from drop zone -> slot {} …",
         len,
         target
     );
 
-    // Stream: drop zone -> slot region, hashing the logical stream.
+    // Stream: drop zone -> slot region, hashing the logical stream. The
+    // payload starts at the sector after the drop-zone header.
     let mut h = Sha256::new();
     let mut buf = alloc::vec![0u8; CHUNK];
     let mut done = 0u64;
+    let payload_base = DROP_ZONE_LBA + 1;
     while done < len {
         let want = core::cmp::min(CHUNK as u64, len - done);
         let padded = (want as usize).div_ceil(SECTOR) * SECTOR;
         let sector_off = done / SECTOR as u64;
         if d
-            .read_blocks(DROP_ZONE_LBA + 1 + sector_off, &mut buf[..padded])
+            .read_blocks(payload_base + sector_off, &mut buf[..padded])
             .is_err()
         {
             crate::println!("rebuild: stage: drop-zone read failed at byte {}", done);
@@ -390,6 +383,9 @@ fn do_stage() -> u64 {
     next.trial_tag = tag;
     next.image_len = len;
     next.image_sha256 = hash;
+    next.other_image_len = previous.len;
+    next.other_image_sha256 = previous.sha256;
+    next.trial_count = 0; // chainloader §4: a fresh candidate restarts the watchdog
     if !store_record(&next) {
         crate::println!("rebuild: stage: slot record write failed");
         return u64::MAX;
@@ -404,7 +400,8 @@ fn do_stage() -> u64 {
 
 /// Arm the trial: re-verify the staged image byte-for-byte (a torn/corrupted
 /// slot is caught HERE, before any reboot), then the hash-bound human gate,
-/// then record -> TRIAL.
+/// then record -> TRIAL. `trial_count` is 0 (reset by stage) — the watchdog
+/// is armed for the candidate's first boot.
 fn do_boot_next() -> u64 {
     let Some(rec) = load_record() else {
         crate::println!("rebuild: boot-next: no slot record");
@@ -417,7 +414,10 @@ fn do_boot_next() -> u64 {
         );
         return u64::MAX;
     }
-    crate::println!("rebuild: re-verifying staged image ({} bytes)…", rec.image_len);
+    crate::println!(
+        "rebuild: re-verifying staged image ({} bytes)…",
+        rec.image_len
+    );
     let Some(hash) = hash_region(slot_base(rec.trial_slot), rec.image_len) else {
         crate::println!("rebuild: boot-next: re-verify read failed");
         return u64::MAX;
@@ -446,6 +446,7 @@ fn do_boot_next() -> u64 {
     );
     let mut next = rec.clone();
     next.state = SRBL_TRIAL;
+    // trial_count stays 0 (stage reset it); the candidate's boot_check stamps 1.
     if !store_record(&next) {
         crate::println!("rebuild: boot-next: slot record write failed");
         return u64::MAX;
@@ -506,7 +507,8 @@ pub fn run_rebuild(op: u64) -> u64 {
             print_status();
             0
         }
-        REBUILD_OP_STAGE => do_stage(),
+        REBUILD_OP_STAGE => do_stage(false),
+        REBUILD_OP_STAGE_KERNEL => do_stage(true),
         REBUILD_OP_BOOT_NEXT => do_boot_next(),
         REBUILD_OP_KEEP => do_keep(),
         REBUILD_OP_REVERT => do_revert(),

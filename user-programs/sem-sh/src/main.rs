@@ -932,9 +932,9 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             println!("  usbenum             re-run xHCI port enum (after plugging in a device)");
             println!("  netinfo             network stack + active NIC/e1000e diagnostics");
             println!("  demos               run the full boot DEMO suite (ESC aborts)");
-            println!("  selfdev N           run self-dev demo N (80|83|87|88|93 autocompile only; 97 any build)");
+            println!("  selfdev N           run one demo (48|49|97 any build; 80|83|87|88|93 autocompile)");
             println!("  semos ...           package manager (M43/M44): update | list | fetch <pkg> | install <pkg> | remove <pkg>");
-            println!("  rebuild ...         self-rebuild slots (M22a): status | stage | boot-next | keep | revert");
+            println!("  rebuild ...         self-rebuild: status | stage | stage-kernel | boot-next | keep | revert");
             println!("  hub ...               smart-home hub (DEMO 98): start | stop | intents");
             println!("  pair QR-STRING      pair a phone (companion app) — console only");
             println!("  paired              list paired devices");
@@ -990,11 +990,11 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             // Run ONE self-dev demo on demand — the kernel drives it in this
             // call's context (like `demos`), so the approval prompt's
             // interaction happens right here while the command runs. Needs an
-            // autocompile kernel build (the demos drive the on-device rustc).
+            // autocompile build only for the compiler-driven demos.
             let n: u64 = match argv.get(1).and_then(|s| s.parse().ok()) {
-                Some(n @ (80 | 83 | 87 | 88 | 93 | 97)) => n,
+                Some(n @ (48 | 49 | 80 | 83 | 87 | 88 | 93 | 97)) => n,
                 _ => {
-                    println!("selfdev: usage: selfdev 80|83|87|88|93|97");
+                    println!("selfdev: usage: selfdev 48|49|80|83|87|88|93|97");
                     return 2;
                 }
             };
@@ -1026,20 +1026,17 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             if rc == u64::MAX { 1 } else { 0 }
         }
         "rebuild" => {
-            // M22a self-rebuild slots (docs/self-rebuild-design.md):
-            //   rebuild status     slot record dump (read-only)
-            //   rebuild stage      drop zone -> inactive slot, hash-bound
-            //   rebuild boot-next  re-verify + human gate -> arm trial
-            //   rebuild keep       HEALTHY -> PROMOTED (human gate)
-            //   rebuild revert     -> REVERTED (next boot: last-known-good)
+            // M22a whole-image stage is kept for its QEMU harness; M22b's
+            // physical chainstub accepts only strict kernel-ELF staging.
             let op: u64 = match argv.get(1).map(|s| s.as_str()) {
                 Some("status") => 1,
                 Some("stage") => 2,
                 Some("boot-next") => 3,
                 Some("keep") => 4,
                 Some("revert") => 5,
+                Some("stage-kernel") => 6,
                 _ => {
-                    println!("rebuild: usage: rebuild status | stage | boot-next | keep | revert");
+                    println!("rebuild: usage: rebuild status | stage | stage-kernel | boot-next | keep | revert");
                     return 2;
                 }
             };

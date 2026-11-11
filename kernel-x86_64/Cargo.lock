@@ -654,12 +654,17 @@ dependencies = [
  "bitflags 2.11.1",
  "bootloader_api",
  "kernel-core",
+ "semos-srbl",
  "spin",
  "tiny-skia",
  "ttf-parser",
  "volatile 0.6.1",
  "x86_64",
 ]
+
+[[package]]
+name = "semos-srbl"
+version = "0.1.0"
 
 [[package]]
 name = "semver"

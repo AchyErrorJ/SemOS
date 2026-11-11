@@ -11,7 +11,7 @@ set -euo pipefail
 #   bash tools/esp-install/install-semos-esp.sh
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-IMG="$REPO_ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
+IMG="${IMG:-$REPO_ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img}"
 EXTRACT="$REPO_ROOT/tools/esp-install/extract-semos-uefi.py"
 ESP="${ESP:-/boot/efi}"
 LABEL="${LABEL:-SemOS}"
@@ -50,6 +50,9 @@ ORIGINAL_BOOTORDER="$(sudo efibootmgr | sed -n 's/^BootOrder: //p' || true)"
 
 sudo mkdir -p "$ESP/EFI/SemOS"
 TS="$(date +%Y%m%d-%H%M%S)"
+BAK_RETAIN="${BAK_RETAIN:-2}"
+sudo sh -c 'ls -1dt "$1"/kernel-x86_64.bak-* 2>/dev/null | tail -n +"$(( $2 + 1 ))" | xargs -r rm -rf' _ "$ESP" "$BAK_RETAIN"
+sudo sh -c 'ls -1dt "$1"/EFI/SemOS/BOOTX64.EFI.bak-* 2>/dev/null | tail -n +"$(( $2 + 1 ))" | xargs -r rm -rf' _ "$ESP" "$BAK_RETAIN"
 # Existence checks go through sudo: the ESP is mounted root-only
 # (fmask/dmask 0077) on Pop!_OS, so unprivileged -e tests are blind and the
 # backups below would be silently skipped.

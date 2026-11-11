@@ -809,10 +809,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         println!("    SemFS journal: no virtio0/usb0 — RAM-only this boot");
     }
 
-    // M22a self-rebuild: if the slot record says a trial is armed, decide
-    // whether WE are the candidate (arm the health gate; the rebuild-test
-    // feeder runs it) or a stale trial is being reverted (auto-revert is
-    // the default failure direction). Cheap no-op when no record exists.
+    // Self-rebuild: identify a trial candidate (the production task or test
+    // feeder runs the health gate) or revert a stale trial to last-known-good.
     rebuild::boot_check();
 
     kernel_core::semantic::vector::init_global_vector_index();
@@ -1099,11 +1097,19 @@ fn init_loader_task() {
     // feeder drives the slot state machine per boot based on the SRBL
     // record (see rebuild_test_task); the harness plays the M22b loader by
     // choosing which UEFI image boots and answers the gates 'y' over serial.
-    #[cfg(feature = "rebuild-test")]
+    #[cfg(any(feature = "rebuild-test", feature = "production-health-test"))]
     {
         match crate::context::spawn_task("rebuild-test", rebuild_test_task) {
             Some(slot) => println!("[rebuild-test] feeder task in slot {}", slot),
             None => println!("[rebuild-test] could not spawn feeder task"),
+        }
+    }
+
+    #[cfg(not(feature = "rebuild-test"))]
+    if rebuild::trial_active() {
+        match crate::context::spawn_task("rebuild-trial", rebuild_trial_task) {
+            Some(slot) => println!("[rebuild] production health gate in slot {}", slot),
+            None => println!("[rebuild] could not spawn production health gate"),
         }
     }
 
@@ -1430,6 +1436,44 @@ fn pkg_test_task() {
     }
 }
 
+fn run_trial_health_gate() -> bool {
+    use kernel_core::fs::paths::Namespace;
+
+    let journal_ok = kernel_core::semantic::journal::is_mounted();
+    let ns_ok = Namespace::resolve("/tmp").is_ok();
+    let spawn_ok =
+        demo80_spawn_wait("/bin/sem-sh", &["/bin/sem-sh", "-c", "true"], 3) == Some(0);
+    #[cfg(feature = "rng-health")]
+    let rng_ok = virtio::rng::entropy_ok();
+    #[cfg(not(feature = "rng-health"))]
+    let rng_ok = true;
+    if journal_ok && ns_ok && spawn_ok && rng_ok {
+        rebuild::mark_healthy();
+        true
+    } else {
+        println!(
+            "[rebuild] health gate FAILED: journal={} ns={} spawn={} rng={}",
+            journal_ok, ns_ok, spawn_ok, rng_ok
+        );
+        false
+    }
+}
+
+#[cfg(not(feature = "rebuild-test"))]
+fn rebuild_trial_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    if run_trial_health_gate() {
+        println!("[rebuild] trial is HEALTHY — run `rebuild keep` to promote it");
+    } else {
+        println!("[rebuild] trial remains unapproved — reboot to revert to last-known-good");
+    }
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
 /// `--features rebuild-test` feeder: the DEMO 94/95/96 slot state machine,
 /// keyed on (trial_active, SRBL state):
 ///   - trial boot (tag matches): run the health gate (journal mounted +
@@ -1443,51 +1487,62 @@ fn pkg_test_task() {
 ///   - stale TRIAL on a non-candidate kernel: handled at boot_check
 ///     (→ REVERTED, [DEMO 95] PASS) before this feeder runs.
 /// Parks forever at the end — see selfdev80_test_task.
-#[cfg(feature = "rebuild-test")]
+#[cfg(any(feature = "rebuild-test", feature = "production-health-test"))]
 fn rebuild_test_task() {
-    use kernel_core::fs::paths::Namespace;
     use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
 
     let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    #[cfg(any(feature = "m22b-test", feature = "production-health-test"))]
+    let stage_command = "rebuild stage-kernel\n";
+    #[cfg(not(any(feature = "m22b-test", feature = "production-health-test")))]
+    let stage_command = "rebuild stage\n";
+    let stage_pause = if cfg!(any(feature = "m22b-test", feature = "production-health-test")) {
+        60
+    } else {
+        600
+    };
     if rebuild::trial_active() {
-        #[cfg(feature = "rebuild-sabotage")]
+        #[cfg(all(feature = "m22b-test", not(feature = "rebuild-sabotage")))]
+        println!("[DEMO 102a] PASS: chainstub selected the trial kernel");
+        #[cfg(feature = "production-health-test")]
+        {
+            for _ in 0..60 {
+                if rebuild::current_state() == Some(rebuild::SRBL_HEALTHY) {
+                    break;
+                }
+                let _ = dispatch(SYS_SLEEP, 62, 0, 0, 0);
+            }
+            for &b in b"rebuild keep\n" {
+                tty::input_push(b);
+            }
+            println!("[production-health-test] typed keep after production HEALTHY");
+        }
+        #[cfg(all(not(feature = "production-health-test"), feature = "rebuild-sabotage"))]
         {
             println!("[rebuild] health gate FAILED (sabotage build) — staying TRIAL");
         }
-        #[cfg(not(feature = "rebuild-sabotage"))]
-        {
-            // Health gate: state readable (journal replayed), namespace
-            // alive, fenced spawn works — plus, for forged-kernel trials
-            // (rng-health), the entropy proof: the agent-written driver
-            // must be doing real hardware work.
-            let journal_ok = kernel_core::semantic::journal::is_mounted();
-            let ns_ok = Namespace::resolve("/hello.rs").is_ok();
-            let spawn_ok =
-                demo80_spawn_wait("/bin/sem-sh", &["/bin/sem-sh", "-c", "true"], 3) == Some(0);
+        #[cfg(all(not(feature = "production-health-test"), not(feature = "rebuild-sabotage")))]
+        if run_trial_health_gate() {
             #[cfg(feature = "rng-health")]
-            let rng_ok = virtio::rng::entropy_ok();
-            #[cfg(not(feature = "rng-health"))]
-            let rng_ok = true;
-            if journal_ok && ns_ok && spawn_ok && rng_ok {
-                rebuild::mark_healthy();
-                #[cfg(feature = "rng-health")]
-                println!("[DEMO 100] PASS: agent-written virtio-rng driver live — entropy proof inside the trial health gate");
-                let _ = dispatch(SYS_SLEEP, 3 * 62, 0, 0, 0);
-                for &b in b"rebuild keep\n" {
-                    tty::input_push(b);
-                }
-                println!("[rebuild-test] typed 'rebuild keep' (approval via serial 'y')");
-            } else {
-                println!(
-                    "[rebuild] health gate FAILED: journal={} ns={} spawn={} rng={}",
-                    journal_ok, ns_ok, spawn_ok, rng_ok
-                );
+            println!("[DEMO 100] PASS: agent-written virtio-rng driver live — entropy proof inside the trial health gate");
+            let _ = dispatch(SYS_SLEEP, 3 * 62, 0, 0, 0);
+            for &b in b"rebuild keep\n" {
+                tty::input_push(b);
             }
+            println!("[rebuild-test] typed 'rebuild keep' (approval via serial 'y')");
         }
     } else {
         match rebuild::current_state() {
             None | Some(rebuild::SRBL_EMPTY) => {
-                for (line, pause) in [("rebuild status\n", 5u64), ("rebuild stage\n", 600)] {
+                #[cfg(any(feature = "m22b-test", feature = "production-health-test"))]
+                let commands = [
+                    ("rebuild status\n", 5u64),
+                    (stage_command, stage_pause),
+                    ("rebuild boot-next\n", 30),
+                ];
+                #[cfg(not(any(feature = "m22b-test", feature = "production-health-test")))]
+                let commands = [("rebuild status\n", 5u64), (stage_command, stage_pause)];
+                for &(line, pause) in commands.iter() {
                     for &b in line.as_bytes() {
                         tty::input_push(b);
                     }
@@ -1498,7 +1553,7 @@ fn rebuild_test_task() {
             Some(rebuild::SRBL_STAGED) => {
                 for (line, pause) in [
                     ("rebuild boot-next\n", 30u64), // refused if host corrupted (DEMO 96)
-                    ("rebuild stage\n", 600),       // clean re-stage
+                    (stage_command, stage_pause),   // clean re-stage
                     ("rebuild boot-next\n", 30),    // gate 'y' -> TRIAL armed
                 ] {
                     for &b in line.as_bytes() {
@@ -1509,7 +1564,7 @@ fn rebuild_test_task() {
                 println!("[rebuild-test] trial armed — reboot into the candidate");
             }
             Some(rebuild::SRBL_PROMOTED) => {
-                for (line, pause) in [("rebuild stage\n", 600u64), ("rebuild boot-next\n", 30)] {
+                for (line, pause) in [(stage_command, stage_pause), ("rebuild boot-next\n", 30)] {
                     for &b in line.as_bytes() {
                         tty::input_push(b);
                     }
@@ -1736,6 +1791,26 @@ fn demos_repro_test_task() {
 /// Interruptible: Ctrl+C (keyboard::ABORT_REQUESTED, set by the PS/2 IRQ
 /// handler) is checked in the spawn-wait polls and the approval gate.
 pub(crate) fn run_selfdev(demo: u64) -> u64 {
+    if demo == 48 || demo == 49 {
+        if !kernel_core::net::is_initialized() {
+            println!("selfdev {}: network is not initialized", demo);
+            return u64::MAX;
+        }
+        if demo == 48 {
+            if !crate::agent::api_key().is_empty() {
+                println!("selfdev 48: use a keyless build (expected HTTP 401)");
+                return u64::MAX;
+            }
+            crate::demos::agent_live_demo();
+        } else {
+            if crate::agent::api_key().is_empty() {
+                println!("selfdev 49: no API key configured in this build");
+                return u64::MAX;
+            }
+            crate::demos::agent_loop_demo();
+        }
+        return 0;
+    }
     // DEMO 97 needs no on-device compiler — the redteam guest is prebuilt —
     // so it is available in every build, not just autocompile ones.
     if demo == 97 {

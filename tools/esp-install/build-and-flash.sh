@@ -106,6 +106,15 @@ if [[ "$DO_BUILD" == "1" ]]; then
 
   log "Wrapping bootable UEFI + BIOS images"
   ( cd x86_64-runner && cargo run --release )
+
+  if [[ "$FULL_INSTALL" == "1" ]]; then
+    log "Building M22b chainstub and chainloader-enabled UEFI image"
+    ( cd tools/chainstub && cargo build --release )
+    python3 tools/make-m22b-image.py \
+      "$IMG" \
+      "$REPO_ROOT/tools/chainstub/target/x86_64-unknown-uefi/release/semos-chainstub.efi" \
+      "$REPO_ROOT/out/semos-m22b.img"
+  fi
 fi
 
 if [[ ! -f "$IMG" ]]; then
@@ -124,8 +133,14 @@ fi
 
 # Full install path: hand off to the loader+efibootmgr installer.
 if [[ "$FULL_INSTALL" == "1" ]]; then
-  log "Full install (loader + firmware boot entry) via install-semos-esp.sh"
-  exec bash "$INSTALL"
+  CHAINSTUB_IMG="$REPO_ROOT/out/semos-m22b.img"
+  if [[ ! -f "$CHAINSTUB_IMG" ]]; then
+    echo "missing chainstub image: $CHAINSTUB_IMG" >&2
+    echo "run --full without --no-build first." >&2
+    exit 1
+  fi
+  log "Full install (M22b chainstub + firmware boot entry) via install-semos-esp.sh"
+  IMG="$CHAINSTUB_IMG" exec bash "$INSTALL"
 fi
 
 # Kernel-only ESP update.
