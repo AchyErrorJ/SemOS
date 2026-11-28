@@ -1,8 +1,9 @@
 //! Minimal polled Intel e1000e Ethernet driver for SemOS.
 //!
-//! Targets the Lenovo T540p on-board Intel I217-LM (PCI 00:19.0,
-//! vendor/device 0x8086/0x153a). Uses MMIO BAR0 and polled RX/TX; no
-//! interrupts, no MSI/MSI-X, no checksum offloads, no VLAN handling.
+//! Targets Intel I217-LM (T540p) and QEMU's 82574L. The I225-LM probe is
+//! delegated to `igc.rs`, which implements that chip's different queue layout.
+//! Uses MMIO BAR0 and polled RX/TX; no interrupts, MSI/MSI-X, checksum
+//! offloads, or VLAN handling.
 //!
 //! The register layout follows the standard Intel e1000/e1000e legacy
 //! PCI-Express MAC. Register offsets and reset sequence are derived from
@@ -11,7 +12,7 @@
 //!
 //! # Architecture
 //!
-//! - Probe PCI for class 0x02/0x00/0x00 or vendor/device 0x8086/0x153a.
+//! - Probe all PCI buses for a supported Intel NIC.
 //! - Map BAR0 MMIO via `pci::mmio_bar64` + `paging::phys_to_virt`.
 //! - Reset the MAC, read MAC address from RAL0/RAH0.
 //! - Set up one legacy RX descriptor ring and one legacy TX descriptor ring.
@@ -39,6 +40,7 @@ use kernel_core::drivers::traits::{NetDevice, DriverError, DriverResult};
 
 const INTEL_VENDOR_ID: u16 = 0x8086;
 const I217LM_DEVICE_ID: u16 = 0x153a;
+const I225LM_DEVICE_ID: u16 = 0x15f2;
 /// QEMU's `-device e1000e` (82574L). Same legacy register map; accepted so
 /// the driver can be exercised under QEMU (netlog/CI runs) where no I217-LM
 /// exists. QEMU pre-configures the emulated PHY with link-up when the netdev
@@ -300,35 +302,45 @@ unsafe fn wr64(offset: u32, value: u64) {
 // Initialization
 // ============================================================================
 
-/// Probe for the Intel I217-LM and bring it up. Returns `true` if found and
-/// initialized.
-pub fn init() -> bool {
-    // Prefer class scan so other e1000e-class NICs have a chance later.
-    let loc = match pci::find_by_class(0x02, 0x00, 0x00) {
-        Some(l) => {
-            let (_c, _sc, _pi) = pci::class_triple(l);
-            let v = l.vendor_id();
-            let d = l.device_id();
-            if v != INTEL_VENDOR_ID || (d != I217LM_DEVICE_ID && d != QEMU_82574L_DEVICE_ID) {
-                crate::println!(
-                    "[e1000e] PCI class 02/00/00 device {:04X}:{:04X} is not I217-LM/82574L; skipping",
-                    v, d
-                );
-                return false;
+fn find_supported_nic() -> Option<pci::Location> {
+    for bus in 0..=u8::MAX {
+        for slot in 0..32u8 {
+            let loc0 = pci::Location { bus, slot, func: 0 };
+            if loc0.vendor_id() == 0xFFFF {
+                continue;
             }
-            l
-        }
-        None => {
-            // Fallback to explicit vendor/device scan.
-            match pci::find_first(INTEL_VENDOR_ID, I217LM_DEVICE_ID) {
-                Some(l) => l,
-                None => {
-                    crate::println!("[e1000e] no Intel I217-LM on PCI bus 0");
-                    return false;
+            let header_type = (pci::read_u32(bus, slot, 0, 0x0C) >> 16) as u8;
+            let functions = if header_type & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..functions {
+                let loc = pci::Location { bus, slot, func };
+                if loc.vendor_id() != INTEL_VENDOR_ID {
+                    continue;
+                }
+                if matches!(
+                    loc.device_id(),
+                    I217LM_DEVICE_ID | I225LM_DEVICE_ID | QEMU_82574L_DEVICE_ID
+                ) {
+                    return Some(loc);
                 }
             }
         }
+    }
+    None
+}
+
+/// Probe for a supported Intel e1000e NIC and bring it up.
+pub fn init() -> bool {
+    let loc = match find_supported_nic() {
+        Some(loc) => loc,
+        None => {
+            crate::println!("[e1000e] no supported Intel NIC on any PCI bus");
+            return false;
+        }
     };
+
+    if loc.device_id() == I225LM_DEVICE_ID {
+        return crate::igc::init();
+    }
 
     loc.enable_io_and_bus_master();
 
@@ -340,14 +352,19 @@ pub fn init() -> bool {
         }
     };
 
+    let mmio = paging::phys_to_virt(phys_base);
+    if !paging::ensure_kernel_mapped(mmio, phys_base, 0x20000, paging::mapping_attrs_4k(mmio)) {
+        crate::println!("[e1000e] failed to map MMIO window at physical 0x{:X}", phys_base);
+        return false;
+    }
     unsafe {
         MMIO_PHYS = phys_base;
-        MMIO_BASE = paging::phys_to_virt(phys_base);
+        MMIO_BASE = mmio;
     }
 
     crate::println!(
-        "[e1000e] PCI 00:{:02X}.{}  MMIO=0x{:016X}  ven=0x{:04X} dev=0x{:04X}",
-        loc.slot, loc.func, phys_base, loc.vendor_id(), loc.device_id()
+        "[e1000e] PCI {:02X}:{:02X}.{}  MMIO=0x{:016X}  ven=0x{:04X} dev=0x{:04X}",
+        loc.bus, loc.slot, loc.func, phys_base, loc.vendor_id(), loc.device_id()
     );
 
     if !reset() {
@@ -786,6 +803,9 @@ pub static E1000E_NET: E1000eNet = E1000eNet;
 
 /// Register with kernel-core's driver registry. Must be called after `init()`.
 pub fn register_with_kernel_core() -> bool {
+    if crate::igc::is_initialized() {
+        return crate::igc::register_with_kernel_core();
+    }
     kernel_core::drivers::registry::register_net("e1000e0", &E1000E_NET)
 }
 
@@ -795,6 +815,9 @@ pub fn register_with_kernel_core() -> bool {
 /// no register writes. It is safe to run repeatedly from the `netinfo` shell
 /// command during the first T540p cable validation.
 pub fn print_diagnostics() -> bool {
+    if crate::igc::is_initialized() {
+        return crate::igc::print_diagnostics();
+    }
     if unsafe { MMIO_BASE == 0 } {
         crate::println!("e1000e: not initialized (MMIO base is zero)");
         return false;

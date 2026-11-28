@@ -290,7 +290,22 @@ fn parse_response(buf: &[u8], txid: u16) -> Option<Ipv4Address> {
 /// the query times out, or the response is malformed / has no A record.
 /// On success the result is cached so a second call returns immediately
 /// without a new query.
+fn parse_ipv4(host: &str) -> Option<Ipv4Address> {
+    let mut octets = [0u8; 4];
+    let mut parts = host.split('.');
+    for octet in &mut octets {
+        *octet = parts.next()?.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]))
+}
+
 pub fn resolve(host: &str) -> Option<Ipv4Address> {
+    if let Some(ip) = parse_ipv4(host) {
+        return Some(ip);
+    }
     if let Some(ip) = cache_lookup(host) {
         return Some(ip);
     }
@@ -321,6 +336,7 @@ pub fn resolve(host: &str) -> Option<Ipv4Address> {
     // polls until a reply arrives or we hit MAX_POLLS.
     let remote = IpEndpoint::new(IpAddress::Ipv4(super::state::dns_server()), DNS_PORT);
     let send_query = || -> bool {
+        let _net = super::state::lock();
         unsafe {
             match super::state::sockets_mut() {
                 Some(sockets) => sockets
@@ -350,22 +366,35 @@ pub fn resolve(host: &str) -> Option<Ipv4Address> {
     let mut result = None;
     let mut rx_seen = false;
     let mut safety = 0u64;
+    crate::platform::get().enable_interrupts();
     loop {
+        if crate::platform::get().abort_requested() {
+            break;
+        }
         super::state::poll();
-        let got = unsafe {
-            let sockets = match super::state::sockets_mut() {
-                Some(s) => s,
-                None => break,
-            };
-            let socket = sockets.get_mut::<udp::Socket>(handle);
-            if socket.can_recv() {
-                let mut rx = [0u8; UDP_PAYLOAD];
-                match socket.recv_slice(&mut rx) {
-                    Ok((n, _meta)) => { rx_seen = true; parse_response(&rx[..n], txid) }
-                    Err(_) => None,
+        let got = {
+            let _net = super::state::lock();
+            unsafe {
+                let sockets = match super::state::sockets_mut() {
+                    Some(s) => s,
+                    None => break,
+                };
+                let socket = sockets.get_mut::<udp::Socket>(handle);
+                if socket.can_recv() {
+                    let mut rx = [0u8; UDP_PAYLOAD];
+                    match socket.recv_slice(&mut rx) {
+                        Ok((n, _meta)) => {
+                            rx_seen = true;
+                            crate::platform::log("[dns] received response bytes=");
+                            crate::platform::log_num(n as u64);
+                            crate::platform::log("\n");
+                            parse_response(&rx[..n], txid)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
                 }
-            } else {
-                None
             }
         };
         if let Some(ip) = got {
@@ -390,6 +419,17 @@ pub fn resolve(host: &str) -> Option<Ipv4Address> {
 
     if let Some(ip) = result {
         cache_insert(host, ip);
+        crate::platform::log("[dns] resolved ");
+        crate::platform::log(host);
+        crate::platform::log("\n");
+    } else {
+        crate::platform::log(if rx_seen {
+            "[dns] response rejected: "
+        } else {
+            "[dns] response timeout: "
+        });
+        crate::platform::log(host);
+        crate::platform::log("\n");
     }
     result
 }
@@ -401,6 +441,7 @@ pub fn resolve(host: &str) -> Option<Ipv4Address> {
 /// Build a UDP socket from the static buffers, bind it to the ephemeral
 /// local port, and add it to the SocketSet. Returns its handle.
 fn open_socket() -> Option<SocketHandle> {
+    let _net = super::state::lock();
     unsafe {
         let rx_meta: &'static mut [udp::PacketMetadata] =
             &mut *core::ptr::addr_of_mut!(UDP_RX_META);
@@ -424,10 +465,31 @@ fn open_socket() -> Option<SocketHandle> {
 
 /// Close and remove the UDP socket, freeing its SocketSet slot for reuse.
 fn close_socket(handle: SocketHandle) {
+    let _net = super::state::lock();
     unsafe {
         if let Some(sockets) = super::state::sockets_mut() {
             sockets.get_mut::<udp::Socket>(handle).close();
             sockets.remove(handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ipv4;
+
+    #[test]
+    fn parses_ipv4_literals_without_dns() {
+        let ip = parse_ipv4("192.168.1.1").unwrap();
+        assert_eq!(ip.as_bytes(), &[192, 168, 1, 1]);
+        assert!(parse_ipv4("93.184.215.14").is_some());
+    }
+
+    #[test]
+    fn rejects_hostnames_and_invalid_ipv4() {
+        assert!(parse_ipv4("example.com").is_none());
+        assert!(parse_ipv4("192.168.1").is_none());
+        assert!(parse_ipv4("192.168.1.256").is_none());
+        assert!(parse_ipv4("192.168.1.1.2").is_none());
     }
 }

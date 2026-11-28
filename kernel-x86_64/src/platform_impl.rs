@@ -42,7 +42,11 @@ impl Platform for X86Platform {
     }
 
     fn schedule(&self) {
+        let restore_interrupts = x86_64::instructions::interrupts::are_enabled();
         crate::context::schedule();
+        if restore_interrupts {
+            x86_64::instructions::interrupts::enable();
+        }
     }
 
     fn user_range_mapped(&self, _cr3: u64, addr: u64, size: u64) -> bool {
@@ -273,12 +277,25 @@ impl Platform for X86Platform {
 
     fn reset_tty_flags(&self) {
         crate::tty::SUPPRESS_TTY_INPUT.store(false, core::sync::atomic::Ordering::Release);
-        crate::FULLSCREEN_APP_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+        if !crate::KERNEL_FULLSCREEN_APP_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+            crate::FULLSCREEN_APP_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+        }
         fb_unflip();
     }
 
     fn enable_interrupts(&self) {
         x86_64::instructions::interrupts::enable();
+    }
+
+    fn abort_requested(&self) -> bool {
+        crate::pump_keyboard();
+        crate::keyboard::abort_requested()
+            || crate::keyboard::SKIP_DEMOS.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn clear_abort(&self) {
+        crate::keyboard::clear_abort();
+        crate::keyboard::SKIP_DEMOS.store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
     fn llm_ask(&self, prompt: &[u8], out: &mut [u8]) -> usize {

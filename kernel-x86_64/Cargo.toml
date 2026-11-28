@@ -65,6 +65,9 @@ uid-test = []
 # (huge write_file JSON, status-beat burst) through the TUI and asserts pane
 # invariants by pixel readback (the on-hardware "streams superimposed" bug).
 tui-stress-test = []
+# `agent-checkpoints`: persist LOG.TXT before agent network/tool waits so a
+# hard metal wedge leaves a post-mortem trail without an interactive flush.
+agent-checkpoints = []
 # `demos-repro-test`: headless repro of the on-hardware report that
 # `selfdev 80` spontaneously chains into the full demo suite, which then
 # wedges at DEMO 8 — types the user's exact command sequence over the TTY.

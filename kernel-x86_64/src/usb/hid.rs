@@ -42,10 +42,12 @@ impl KeyboardReport {
         })
     }
 
-    /// True if any modifier bit is set (LCtrl=1, LShift=2, LAlt=4, LGUI=8,
-    /// RCtrl=16, RShift=32, RAlt=64, RGUI=128).
     pub fn shift_held(&self) -> bool {
         (self.modifiers & 0x22) != 0
+    }
+
+    pub fn ctrl_held(&self) -> bool {
+        (self.modifiers & 0x11) != 0
     }
 
     /// Iterate the keycodes that are non-zero AND non-error.

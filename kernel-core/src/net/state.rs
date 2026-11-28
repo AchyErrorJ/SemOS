@@ -11,8 +11,8 @@
 //!
 //! Access discipline is the same one the rest of the kernel uses:
 //! `unsafe { &mut *core::ptr::addr_of_mut!(STATIC) }` at every call
-//! site, and don't hold the resulting `&mut` across calls that might
-//! re-enter.
+//! site. Polling and socket mutation hold `lock()` across the whole access,
+//! since timer preemption can otherwise interleave two mutable borrowers.
 //!
 //! # v1 scope
 //! Just the Interface + an empty SocketSet. That's enough for smoltcp
@@ -209,6 +209,11 @@ pub fn init_with_ipconfig(
     }
 }
 
+pub(super) fn lock() -> crate::sync::MutexGuard<'static, ()> {
+    static NET_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+    NET_LOCK.lock()
+}
+
 /// Drive one tick of the network stack. Call this from the scheduler
 /// timer (or any periodic context). Cheap if nothing has changed.
 ///
@@ -216,6 +221,13 @@ pub fn init_with_ipconfig(
 /// timer expired). The return is informational — useful for adaptive
 /// sleeping later; ignore for now.
 pub fn poll() -> bool {
+    let _net = lock();
+    poll_locked()
+}
+
+/// Poll while the caller holds the network lock. UDP logging needs this to
+/// avoid recursively acquiring the non-recursive mutex around each datagram.
+pub(super) fn poll_locked() -> bool {
     POLL_CALLS.fetch_add(1, Ordering::Relaxed);
     unsafe {
         if !INITIALIZED { return false; }

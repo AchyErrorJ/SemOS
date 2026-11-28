@@ -56,6 +56,14 @@ pub trait Platform: Send + Sync + 'static {
     /// No-op by default; arch impl sets IF.
     fn enable_interrupts(&self) {}
 
+    /// Whether the user requested cancellation of a blocking operation.
+    /// Platform-independent network loops poll this so Ctrl+C/Esc can interrupt
+    /// a stalled read without waiting for its normal timeout.
+    fn abort_requested(&self) -> bool { false }
+
+    /// Clear a prior cancellation when the user starts a new network operation.
+    fn clear_abort(&self) {}
+
     /// Run a one-shot LLM query (the shell `ask` builtin / `SYS_ASK`): send
     /// `prompt` to the configured model over the network and write the plain
     /// text answer into `out`, returning its length. Runs synchronously in the

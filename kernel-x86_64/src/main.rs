@@ -84,6 +84,7 @@ mod backlight;
 mod display;
 mod wireless;
 mod e1000e;
+mod igc;
 mod panic_dump;
 pub mod paging;
 pub mod apic;
@@ -99,7 +100,9 @@ pub mod rng;
 pub mod rtc;
 pub mod usb;
 
-use crate::session::{idle_with_heartbeat, interactive_session};
+use crate::session::idle_with_heartbeat;
+#[cfg(feature = "interactive")]
+use crate::session::interactive_session;
 use crate::legacy_demos::*;
 
 /// Set while a kernel-side fullscreen app (the `agent` TUI or the `edit`or)
@@ -107,6 +110,9 @@ use crate::legacy_demos::*;
 /// pumping the USB HID ring so it doesn't race the app's own pump for
 /// keystrokes (both call `usb::xhci::poll_hid`). Set by those apps' run loops.
 pub static FULLSCREEN_APP_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub static KERNEL_FULLSCREEN_APP_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Run the kernel demo suite at boot. Default: OFF — boot lands at the
@@ -387,7 +393,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if !kernel_core::net::is_initialized() {
         if e1000e::init() {
             if e1000e::register_with_kernel_core() {
-                println!("[e1000e] registered with driver registry as 'e1000e0'");
+                println!("[net] Intel NIC registered with driver registry as 'e1000e0'");
                 if let Some(nd) = kernel_core::drivers::registry::get_net("e1000e0") {
                     if kernel_core::net::init(nd) {
                         // Real Ethernet cannot use QEMU SLIRP's fallback
@@ -411,12 +417,26 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         println!("[iwlwifi] registered with driver registry as 'iwlwifi0'");
     }
 
+    #[cfg(feature = "agent-checkpoints")]
+    if kernel_core::net::status().dhcp_started {
+        let deadline = kernel_core::platform::ticks() + 124;
+        while !kernel_core::net::status().dhcp_configured
+            && kernel_core::platform::ticks() < deadline
+        {
+            kernel_core::net::poll();
+            core::hint::spin_loop();
+        }
+        println!("[netlog] DHCP configured={}", kernel_core::net::status().dhcp_configured as u8);
+    }
+
     // USB init. Task #36 root cause: TASK_STACK_SIZE was 16 KiB,
     // adding USB pushed some kernel function's stack frame past
     // the cliff and overflowed into the previous slot's iret-RIP.
     // Fixed by bumping TASK_STACK_SIZE to 64 KiB (Phase 9 M3).
     println!("[*] Probing xHCI USB controller...");
+    crate::netlog::checkpoint();
     let _usb_ok = usb::init_and_enumerate();
+    crate::netlog::checkpoint();
     // Phase 15 M50: if an enumerated USB device is CDC-ECM (tethered phone
     // or USB-Ethernet dongle), register it with the driver registry so the
     // smoltcp glue below can bring up an IP stack on top.
@@ -643,10 +663,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static HELLO_RS_SOURCE: &[u8] = include_bytes!(
         "../../user-programs/semos-rustc/test-sources/hello.rs"
     );
-    // Agent template: the full snake source, written in exactly the shape the
-    // on-device compiler accepts. The agent system prompt points at
-    // /templates/snake.rs so "write me a game" becomes "adapt this known-good
-    // program" instead of from-scratch synthesis the compiler can't take.
+    // Optional snake reference for graphical game development. It is not a
+    // general-purpose template and the agent is not directed to read it.
     #[cfg(feature = "autocompile")]
     static SNAKE_TEMPLATE_SOURCE: &[u8] = include_bytes!(
         "../../user-programs/snake/src/main.rs"
@@ -1442,7 +1460,7 @@ fn run_trial_health_gate() -> bool {
     let journal_ok = kernel_core::semantic::journal::is_mounted();
     let ns_ok = Namespace::resolve("/tmp").is_ok();
     let spawn_ok =
-        demo80_spawn_wait("/bin/sem-sh", &["/bin/sem-sh", "-c", "true"], 3) == Some(0);
+        demo80_spawn_wait_noabort("/bin/sem-sh", &["/bin/sem-sh", "-c", "true"], 3) == Some(0);
     #[cfg(feature = "rng-health")]
     let rng_ok = virtio::rng::entropy_ok();
     #[cfg(not(feature = "rng-health"))]
@@ -1741,6 +1759,7 @@ fn tui_stress_test_task() {
     use kernel_core::syscall::{dispatch, numbers::*};
     // Let the boot console finish its banner so the TUI owns a quiet screen.
     let _ = dispatch(SYS_SLEEP, 4 * 62, 0, 0, 0);
+    crate::demos::agent_tui_input_demo();
     println!();
     println!("================================================================");
     println!("  SemOS DEMO 101: agent TUI stream stress (panes under flooding)");
@@ -2671,6 +2690,14 @@ pub(crate) fn demo80_autocompile() {
 /// timeout. Shared by the DEMO 80 compile and run phases, and by DEMO 97
 /// (which needs no compiler, so this helper is always built).
 fn demo80_spawn_wait(path: &str, args: &[&str], tier: u64) -> Option<u64> {
+    demo80_spawn_wait_impl(path, args, tier, true)
+}
+
+fn demo80_spawn_wait_noabort(path: &str, args: &[&str], tier: u64) -> Option<u64> {
+    demo80_spawn_wait_impl(path, args, tier, false)
+}
+
+fn demo80_spawn_wait_impl(path: &str, args: &[&str], tier: u64, honor_abort: bool) -> Option<u64> {
     use alloc::vec::Vec;
     use kernel_core::scheduler::{self, TaskState};
     use kernel_core::syscall::{dispatch, numbers::*, SpawnArgs};
@@ -2716,7 +2743,7 @@ fn demo80_spawn_wait(path: &str, args: &[&str], tier: u64) -> Option<u64> {
         if scheduler::task_state(slot) == TaskState::Exited {
             break;
         }
-        if crate::keyboard::abort_requested() {
+        if honor_abort && crate::keyboard::abort_requested() {
             // No task-kill API: the child finishes on its own (semos-rustc /
             // sem-sh children always exit); we just stop waiting for it.
             println!(

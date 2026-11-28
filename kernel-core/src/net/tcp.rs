@@ -115,6 +115,7 @@ impl TcpStream {
     /// established. Caller drives [`super::poll`] until [`Self::state`]
     /// reaches `Established` (success) or `Closed` (rejection or RST).
     pub fn connect(remote_ip: Ipv4Address, remote_port: u16) -> Result<Self, TcpError> {
+        let _net = super::state::lock();
         unsafe {
             if SOCKET_IN_USE {
                 return Err(TcpError::SocketBusy);
@@ -163,6 +164,7 @@ impl TcpStream {
     /// Current TCP state. Cheap query — useful in poll loops to detect
     /// when SYN-SENT advances to ESTABLISHED or back to CLOSED.
     pub fn state(&self) -> tcp::State {
+        let _net = super::state::lock();
         unsafe {
             let sockets = match super::state::sockets_mut() {
                 Some(s) => s,
@@ -182,6 +184,7 @@ impl TcpStream {
     /// where `n` may be 0 if nothing's ready right now (caller polls and
     /// retries). Returns `Err(Eof)` if the peer closed cleanly.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, TcpError> {
+        let _net = super::state::lock();
         unsafe {
             let sockets = match super::state::sockets_mut() {
                 Some(s) => s,
@@ -203,6 +206,7 @@ impl TcpStream {
     /// — `n` may be less than `buf.len()` if the ring is filling.
     /// Caller polls and retries with the remainder.
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, TcpError> {
+        let _net = super::state::lock();
         unsafe {
             let sockets = match super::state::sockets_mut() {
                 Some(s) => s,
@@ -223,6 +227,7 @@ impl TcpStream {
     /// until the socket fully drains and returns to CLOSED, then drop
     /// the handle (or let it go out of scope).
     pub fn close(&mut self) {
+        let _net = super::state::lock();
         unsafe {
             if let Some(sockets) = super::state::sockets_mut() {
                 sockets.get_mut::<tcp::Socket>(self.handle).close();
@@ -249,6 +254,7 @@ impl Drop for TcpStream {
         // established — the connect hung. Removing it gives the next connect a
         // clean slate. Single-socket model: exactly one TcpStream owns `handle`,
         // so this removes it exactly once.
+        let _net = super::state::lock();
         unsafe {
             if let Some(sockets) = super::state::sockets_mut() {
                 sockets.remove(self.handle);
@@ -327,6 +333,9 @@ impl embedded_io::Read for TcpStream {
         crate::platform::get().enable_interrupts();
         let start = crate::platform::ticks();
         loop {
+            if crate::platform::get().abort_requested() {
+                return Ok(0);
+            }
             super::state::poll();
             match TcpStream::read(self, buf) {
                 Ok(n) if n > 0 => return Ok(n),
@@ -362,6 +371,9 @@ impl embedded_io::Write for TcpStream {
         crate::platform::get().enable_interrupts(); // keep the timer alive while spinning
         let start = crate::platform::ticks();
         loop {
+            if crate::platform::get().abort_requested() {
+                return Err(TcpError::NotConnected);
+            }
             super::state::poll();
             match TcpStream::write(self, buf) {
                 Ok(n) if n > 0 => return Ok(n),

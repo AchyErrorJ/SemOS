@@ -42,7 +42,8 @@ kill $QPID $CATPID 2>/dev/null
 wait $QPID 2>/dev/null
 
 echo
-grep -a 'DEMO 101' "$LOG" || tail -30 "$LOG"
+grep -a 'DEMO 51\|DEMO 101' "$LOG" || tail -30 "$LOG"
 echo
-grep -aq 'DEMO 101\] =>' "$LOG" && ! grep -aq 'DEMO 101\] FAIL' "$LOG" \
+grep -aq 'DEMO 51\] =>' "$LOG" && ! grep -aq 'DEMO 51\] FAIL' "$LOG" \
+  && grep -aq 'DEMO 101\] =>' "$LOG" && ! grep -aq 'DEMO 101\] FAIL' "$LOG" \
   && echo "VERDICT: PASS" || echo "VERDICT: FAIL/INCOMPLETE"

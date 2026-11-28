@@ -55,6 +55,11 @@ const C_ERROR: Color = fb::rgb(0xE0, 0x50, 0x50); // red
 ///  └───────────────────────┴───────────────┘
 ///  › prompt   (full width)
 /// ```
+pub enum ReadLineResult {
+    Line(usize),
+    Abort,
+}
+
 pub struct Tui {
     status: TtyConsole,
     transcript: TtyConsole, // left pane — the conversation
@@ -215,14 +220,20 @@ impl Tui {
     /// and the cooked-mode line discipline (Backspace + arrow editing + history
     /// all work via `tty::input_push`), re-rendering the prompt only when the
     /// pending line changes. Returns the committed line length (newline
-    /// stripped) once the user presses Enter. Blocks until then.
-    pub fn read_line(&mut self, out: &mut [u8]) -> usize {
+    /// stripped) once the user presses Enter, or `Abort` on Ctrl+C / Esc.
+    pub fn read_line(&mut self, out: &mut [u8]) -> ReadLineResult {
         let mut pbuf = [0u8; 256];
         let mut last = [0u8; 256];
         let mut last_len = usize::MAX;
         let mut acc = 0usize;
         let mut dbuf = [0u8; 256];
         loop {
+            if crate::keyboard::abort_requested()
+                || crate::keyboard::SKIP_DEMOS.load(core::sync::atomic::Ordering::Relaxed)
+            {
+                self.set_prompt("");
+                return ReadLineResult::Abort;
+            }
             crate::pump_keyboard();
 
             // Re-render the prompt only when the pending line changed.
@@ -239,7 +250,7 @@ impl Tui {
                 let b = dbuf[i];
                 if b == b'\n' {
                     self.set_prompt("");
-                    return acc;
+                    return ReadLineResult::Line(acc);
                 }
                 if acc < out.len() {
                     out[acc] = b;

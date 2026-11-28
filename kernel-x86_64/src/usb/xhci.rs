@@ -222,18 +222,9 @@ static mut DCBAA: Dcbaa = Dcbaa([0; MAX_SLOTS + 1]);
 /// Scratchpad: a u64 array whose entries hold physical addresses of
 /// 4 KiB scratchpad pages. The number of entries is read from
 /// HCSPARAMS2 (Max Scratchpad Bufs Hi:Lo). qemu-xhci asks for 0;
-/// typical real hardware is 1-8.
-///
-/// **Sized at 8** because 32 (the original value) allocates 128 KiB
-/// of BSS that pushed our kernel image past a memory-layout boundary
-/// and caused a #GP fault in user-program code around DEMO 8. If a
-/// controller legitimately needs more, `init()` aborts with a clear
-/// log line — bump this constant rather than silently truncating.
-// Real Intel PCH xHCI (W540 Lynx Point, P1 Sunrise Point, etc.)
-// asks for 16 scratchpad buffers. QEMU's qemu-xhci asks for 0.
-// 32 gives headroom for any future hardware without much memory cost
-// (32 * 4 KiB = 128 KiB total).
-const MAX_SCRATCHPAD_BUFS: usize = 32;
+/// real controllers can require dozens. If the limit is exceeded,
+/// `init()` aborts with a clear log rather than silently truncating.
+const MAX_SCRATCHPAD_BUFS: usize = 64;
 #[repr(C, align(4096))]
 struct ScratchpadArray([u64; MAX_SCRATCHPAD_BUFS]);
 #[repr(C, align(4096))]
@@ -513,8 +504,13 @@ unsafe fn write_u64(addr: u64, val: u64) {
 /// Point 8086:A12F, etc.). Falls back to the QEMU vendor/device
 /// match if class search returns nothing, for forward compatibility.
 pub fn discover() -> Option<(pci::Location, u64)> {
-    let loc = pci::find_by_class(0x0C, 0x03, 0x30)
-        .or_else(|| pci::find_first(QEMU_XHCI_VENDOR, QEMU_XHCI_DEVICE))?;
+    let pch = pci::Location { bus: 0, slot: 0x14, func: 0 };
+    let loc = if pch.vendor_id() == 0x8086 && pci::class_triple(pch) == (0x0C, 0x03, 0x30) {
+        pch
+    } else {
+        pci::find_by_class(0x0C, 0x03, 0x30)
+            .or_else(|| pci::find_first(QEMU_XHCI_VENDOR, QEMU_XHCI_DEVICE))?
+    };
     let bar0 = pci::read_u32(loc.bus, loc.slot, loc.func, pci::regs::BAR0);
     let bar1 = pci::read_u32(loc.bus, loc.slot, loc.func, pci::regs::BAR1);
 
@@ -1063,6 +1059,7 @@ pub fn init() -> bool {
     crate::usb::usbdbg!("[xhci] PCI 00:{:02X}.0  MMIO base = 0x{:016X}", loc.slot, mmio_base);
     println!("  [DEMO 18] PASS: xHCI controller found (PCI 00:{:02X}.{})",
         loc.slot, loc.func);
+    crate::netlog::checkpoint();
 
     // Scan for ALL xHCI controllers on PCI bus 0. If there is more than one
     // (e.g. PCH xHCI + Thunderbolt xHCI), the one discover() picked might not
@@ -1099,11 +1096,14 @@ pub fn init() -> bool {
     // the EHCI companion. (Lynx Point W540 + early Sunrise Point.)
     intel_pch_port_routing(loc);
 
-    // The bootloader identity-maps physical memory at PHYS_MEM_OFFSET, so
-    // MMIO accesses go through the phys_to_virt window. xHCI BAR
-    // addresses live in low MMIO (typically below 4 GiB), well within the
-    // mapped region.
+    // Some firmware assigns the xHCI BAR above 4 GiB, outside the bootloader's
+    // existing physical-memory map. Install the 64 KiB register window before
+    // the first MMIO access.
     let mmio = paging::phys_to_virt(mmio_base);
+    if !paging::ensure_kernel_mapped(mmio, mmio_base, 0x10000, paging::mapping_attrs_4k(mmio)) {
+        println!("[xhci] failed to map MMIO window at physical 0x{:X}", mmio_base);
+        return false;
+    }
 
     // ---- Read capability registers ----
     let caplen = unsafe { read_volatile(mmio as *const u8) } as u32;
@@ -1384,6 +1384,7 @@ pub fn init() -> bool {
     crate::usb::usbdbg!("[xhci] running. op_base=0x{:X} run_base=0x{:X} db_base=0x{:X}",
         op_base, run_base, db_base);
     println!("  [DEMO 18] PASS: xHCI reset complete (CRCR ready, ports up)");
+    crate::netlog::checkpoint();
 
     true
 }
@@ -1818,6 +1819,7 @@ pub fn enumerate_ports() -> usize {
     let info = unsafe { match INFO { Some(i) => i, None => return 0 } };
     crate::usb::usbdbg!("[xhci] enumerate_ports() ver=0x{:04X} pr_mask=0x{:08X} max_ports={}",
         info.hciversion, pr_mask_for_version(info.hciversion), info.max_ports);
+    crate::netlog::checkpoint();
 
     // Pass 1: assert Port Power on every root-hub port.
     for port in 1..=info.max_ports {
@@ -1946,6 +1948,7 @@ pub fn enumerate_ports() -> usize {
         } else {
             crate::usb::usbdbg!("[xhci] port {}: connected (PORTSC=0x{:08X})", port, portsc);
         }
+        crate::netlog::checkpoint();
 
         // Reset the port. USB 2 ports latch PRC=1 + PED=1 simultaneously
         // when PR completes. USB 3 ports are different: PR may report

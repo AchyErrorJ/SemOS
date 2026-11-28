@@ -285,10 +285,26 @@ fn do_fetch(url: &str) -> i32 {
         return 2;
     }
 
-    let mut stream = match TcpStream::connect(host, port) {
-        Ok(s) => s,
+    let ip = match semos_std::net::resolve(host) {
+        Some(ip) => ip,
+        None => {
+            println!("sem-sh: fetch: DNS resolution failed ({})", host);
+            return 1;
+        }
+    };
+    let connect_started = unsafe { syscall0(SYS_TIME) };
+    println!("sem-sh: fetch: connecting to {}:{} (budget ~10 s)", ip, port);
+    let connect_result = TcpStream::connect_addr(ip, port);
+    let connect_ticks = unsafe { syscall0(SYS_TIME) }.saturating_sub(connect_started);
+    let connect_ms = connect_ticks.saturating_mul(1000) / 62;
+    let mut stream = match connect_result {
+        Ok(s) => {
+            println!("sem-sh: fetch: TCP connected in {} ticks (~{} ms)", connect_ticks, connect_ms);
+            s
+        }
         Err(_) => {
-            println!("sem-sh: fetch: connect failed ({}:{})", host, port);
+            println!("sem-sh: fetch: TCP connect failed after {} ticks (~{} ms) ({}:{} via {})",
+                connect_ticks, connect_ms, host, port, ip);
             return 1;
         }
     };

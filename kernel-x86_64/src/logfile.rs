@@ -47,7 +47,7 @@ const LINE_MAX: usize = 1024;
 static LAST_HEAD: AtomicU64 = AtomicU64::new(0);
 
 pub fn run() -> u64 {
-    for name in ["sata0", "nvme0", "virtio0"] {
+    for name in ["sata0", "nvme0", "virtio0", "usb0"] {
         let Some(dev) = registry::get_block(name) else {
             continue;
         };

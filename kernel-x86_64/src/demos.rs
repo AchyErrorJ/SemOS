@@ -68,6 +68,41 @@ pub(crate) fn agent_demo() {
         println!("  [DEMO 47] FAIL: tool dispatch got {:?}", read_result);
     }
 
+    let _ = agent::run_tool(
+        "write_file",
+        "{\"path\":\"/agent-json-test\",\"content\":\"fn f() -\\u003e \\u0026str\\n\\uD83D\\uDE00\"}",
+    );
+    let json_result = agent::run_tool("read_file", "{\"path\":\"/agent-json-test\"}");
+    let json_ok = json_result == "fn f() -> &str\n😀";
+    if json_ok {
+        println!("  [DEMO 47] PASS: JSON unicode escapes and surrogate pairs decode byte-exactly");
+    } else {
+        println!("  [DEMO 47] FAIL: JSON unicode decode got {:?}", json_result);
+    }
+
+    let first = alloc::format!(
+        "{{\"path\":\"/agent-append\",\"content\":\"{}\"}}",
+        "A".repeat(1856)
+    );
+    let second = alloc::format!(
+        "{{\"path\":\"/agent-append\",\"content\":\"{}\",\"append\":true}}",
+        "B".repeat(2261)
+    );
+    let _ = agent::run_tool("write_file", &first);
+    let _ = agent::run_tool("write_file", &second);
+    let append_result = agent::run_tool("read_file", "{\"path\":\"/agent-append\"}");
+    let bytes = append_result.as_bytes();
+    let append_ok = bytes.len() == 4117
+        && bytes.first() == Some(&b'A')
+        && bytes.get(1855) == Some(&b'A')
+        && bytes.get(1856) == Some(&b'B')
+        && bytes.last() == Some(&b'B');
+    if append_ok {
+        println!("  [DEMO 47] PASS: append across 4096 bytes preserves both chunks (4117 B)");
+    } else {
+        println!("  [DEMO 47] FAIL: append across 4096 bytes produced {} B", bytes.len());
+    }
+
     // 4. Parse a text response.
     let canned_txt = "{\"content\":[{\"type\":\"text\",\"text\":\"The file says it is OK.\"}]}";
     let rt = agent::parse_response(canned_txt);
@@ -95,7 +130,18 @@ pub(crate) fn agent_demo() {
         println!("  [DEMO 47] FAIL: tool_result follow-up");
     }
 
-    if req_ok && tu_ok && tool_ok && text_ok && follow_ok {
+    let mut guard = agent::ToolLoopGuard::default();
+    let loop_ok = (0..3).all(|_| guard.record("bash", "{\"command\":\"ls /missing\"}"))
+        && !guard.record("bash", "{\"command\":\"ls /missing\"}")
+        && guard.record("bash", "{\"command\":\"ls /\"}")
+        && guard.record("bash", "{\"command\":\"ls /\"}");
+    if loop_ok {
+        println!("  [DEMO 47] PASS: repeated tool-call guard stops loops and resets on progress");
+    } else {
+        println!("  [DEMO 47] FAIL: repeated tool-call guard");
+    }
+
+    if req_ok && tu_ok && tool_ok && json_ok && append_ok && text_ok && follow_ok && loop_ok {
         println!("  [DEMO 47] => M22 stage A: agent protocol + tools work (read_file/write_file); next: live TLS");
     }
 }
@@ -781,12 +827,15 @@ pub(crate) fn agent_bash_tool_demo() {
     let echo_ok = out.contains("RUN_OK");
     let grep_hit = out.contains("NEEDLE_LINE");
     let grep_filtered = !out.contains("alpha"); // grep dropped non-matching lines
-    if echo_ok && grep_hit && grep_filtered {
-        println!("  [DEMO 52] PASS: bash tool ran sem-sh (echo + grep), captured {} B", out.len());
+    let success_status = out.contains("status 0");
+    let failure = agent::run_tool("bash", "{\"command\":\"false\"}");
+    let failure_status = failure.contains("command failed (exit status 1)");
+    if echo_ok && grep_hit && grep_filtered && success_status && failure_status {
+        println!("  [DEMO 52] PASS: bash tool captured output and exit statuses ({} B)", out.len());
         println!("  [DEMO 52] => M22: agent `bash` tool gives Claude the real shell (sem-sh + grep)");
     } else {
-        println!("  [DEMO 52] FAIL: echo={} grep_hit={} filtered={} out={:?}",
-            echo_ok, grep_hit, grep_filtered, out);
+        println!("  [DEMO 52] FAIL: echo={} grep_hit={} filtered={} success_status={} failure_status={} out={:?} failure={:?}",
+            echo_ok, grep_hit, grep_filtered, success_status, failure_status, out, failure);
     }
 }
 
@@ -826,11 +875,21 @@ pub(crate) fn agent_tui_input_demo() {
     // Press Enter, then read the committed line back through read_line.
     tty::input_push(b'\n');
     let mut line = [0u8; 128];
-    let len = t.read_line(&mut line);
+    let len = match t.read_line(&mut line) {
+        crate::tui::ReadLineResult::Line(n) => n,
+        crate::tui::ReadLineResult::Abort => 0,
+    };
     let got = &line[..len];
 
     let render_ok = prompt_ink > 200; // "› summarize /README_" is plenty of ink
     let line_ok = got == typed; // 'X' was backspaced out
+    let mut abort_line = [0u8; 128];
+    crate::keyboard::ABORT_REQUESTED.store(true, core::sync::atomic::Ordering::Relaxed);
+    let ctrl_c_ok = matches!(t.read_line(&mut abort_line), crate::tui::ReadLineResult::Abort);
+    crate::keyboard::clear_abort();
+    crate::keyboard::SKIP_DEMOS.store(true, core::sync::atomic::Ordering::Relaxed);
+    let esc_ok = matches!(t.read_line(&mut abort_line), crate::tui::ReadLineResult::Abort);
+    crate::keyboard::SKIP_DEMOS.store(false, core::sync::atomic::Ordering::Relaxed);
 
     if render_ok {
         println!("  [DEMO 51] PASS: typed line echoed to prompt pane ({} ink px)", prompt_ink);
@@ -844,8 +903,13 @@ pub(crate) fn agent_tui_input_demo() {
     } else {
         println!("  [DEMO 51] FAIL: read_line returned {:?}", got);
     }
-    if render_ok && line_ok {
-        println!("  [DEMO 51] => M22 TUI: keyboard input → prompt echo → committed line works");
+    if ctrl_c_ok && esc_ok {
+        println!("  [DEMO 51] PASS: Ctrl+C and Esc both abort the TUI prompt");
+    } else {
+        println!("  [DEMO 51] FAIL: abort handling ctrl_c={} esc={}", ctrl_c_ok, esc_ok);
+    }
+    if render_ok && line_ok && ctrl_c_ok && esc_ok {
+        println!("  [DEMO 51] => M22 TUI: input, prompt echo, and abort paths work");
     }
 }
 
@@ -880,7 +944,10 @@ pub(crate) fn agent_loop_demo() {
         }
         tty::input_push(b'\n');
         let mut qbuf = [0u8; 256];
-        let n = t.read_line(&mut qbuf);
+        let n = match t.read_line(&mut qbuf) {
+            crate::tui::ReadLineResult::Line(n) => n,
+            crate::tui::ReadLineResult::Abort => 0,
+        };
         String::from_utf8_lossy(&qbuf[..n]).into_owned()
     } else {
         String::from(default_q)

@@ -19,16 +19,9 @@
 //! `init_and_enumerate()` which does the full bring-up and reports
 //! a single struct describing what it found.
 
-/// Verbose USB boot-enumeration logging. The routine xHCI/EHCI/hub bring-up
-/// works, so its per-step log just pushes the shell off-screen. Set this back
-/// to `true` to restore the full enumeration trace for debugging. The
-/// `[DEMO …] PASS` summary lines print regardless of this flag.
-///
-/// 2026-10-28: back to `false` — the T540 bring-up is done (ports route
-/// and enable, devices enumerate, the command-ring recovery survives a
-/// poison stick, and the Kingston journal stick works). Set `true` again
-/// if you need the per-port trace in LOG.TXT for new hardware.
-pub const USB_VERBOSE: bool = false;
+/// Verbose USB boot-enumeration logging, enabled for checkpoint diagnostic
+/// builds. The `[DEMO …] PASS` summary lines print regardless of this flag.
+pub const USB_VERBOSE: bool = cfg!(feature = "agent-checkpoints");
 
 /// `println!` that only fires when `USB_VERBOSE`. Used for the xHCI/EHCI/hub
 /// enumeration trace so it can be silenced/restored with one flag.
@@ -54,10 +47,13 @@ pub mod xhci;
 /// One-shot bring-up. Returns true if at least the controller came up.
 /// Whether a device was enumerated is reported via `xhci::enumerated_device()`.
 pub fn init_and_enumerate() -> bool {
+    crate::netlog::checkpoint();
     let xhci_ok = xhci::init();
+    crate::netlog::checkpoint();
     if xhci_ok {
         let _ = xhci::enumerate_ports();
     }
+    crate::netlog::checkpoint();
     // EHCI second. Since 2026-10-17 intel_pch_port_routing claims ALL USB-2
     // ports for xHCI unconditionally (a stick on an EHCI-routed port is a dead
     // port — the EHCI driver's devices never become usbN block devices), so

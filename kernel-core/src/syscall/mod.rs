@@ -1562,8 +1562,8 @@ fn handle_fwrite(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
         // Path-namespace FD: positional write at the FD cursor (so multiple
         // sequential writes — e.g. shell `echo` emitting text then newline,
         // or io::Write::write_all looping — accumulate instead of clobbering).
-        // Small files splice through a fixed stack buffer (kernel-core has no
-        // allocator); larger writes fall back to whole-file overwrite.
+        // Small files splice through a fixed stack buffer; larger writes use
+        // a heap buffer so appending across 4 KiB never drops existing content.
         Some(FdEntry::Path { suid, position, is_directory, protected }) => {
             if is_directory { return u64::MAX; }
             // Overwriting a binary through an already-open fd is the same
@@ -1584,6 +1584,10 @@ fn handle_fwrite(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
                 None => return u64::MAX,
             };
             let pos = position as usize;
+            let end = match pos.checked_add(len) {
+                Some(end) if end <= crate::semantic::object::MAX_FILE_CONTENT => end,
+                _ => return u64::MAX,
+            };
             let mut registry = crate::semantic::registry::global_registry();
             let obj = match registry.get_mut(&suid) {
                 Some(o) => o,
@@ -1592,18 +1596,32 @@ fn handle_fwrite(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
 
             const SPLICE_CAP: usize = 4096;
             let existing_len = obj.content.len();
-            let new_content = if pos + len <= SPLICE_CAP && existing_len <= SPLICE_CAP {
+            let new_content = if end <= SPLICE_CAP && existing_len <= SPLICE_CAP {
                 // Splice `data` in at `pos`, extending the file if needed.
                 let mut tmp = [0u8; SPLICE_CAP];
                 if let Some(ex) = obj.content.as_bytes() {
                     tmp[..existing_len].copy_from_slice(ex);
                 }
-                tmp[pos..pos + len].copy_from_slice(data);
-                let new_len = core::cmp::max(pos + len, existing_len);
+                tmp[pos..end].copy_from_slice(data);
+                let new_len = core::cmp::max(end, existing_len);
                 crate::semantic::object::ObjectContent::from_bytes(&tmp[..new_len])
             } else {
-                // Too big to splice on the stack — whole-file overwrite.
-                crate::semantic::object::ObjectContent::from_bytes(data)
+                let new_len = core::cmp::max(end, existing_len);
+                let tmp = crate::memory::heap::allocate(new_len, 8);
+                if tmp.is_null() {
+                    return u64::MAX;
+                }
+                let content = unsafe {
+                    tmp.write_bytes(0, new_len);
+                    if let Some(ex) = obj.content.as_bytes() {
+                        core::ptr::copy_nonoverlapping(ex.as_ptr(), tmp, existing_len);
+                    }
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), tmp.add(pos), len);
+                    let merged = core::slice::from_raw_parts(tmp, new_len);
+                    crate::semantic::object::ObjectContent::from_bytes(merged)
+                };
+                crate::memory::heap::deallocate(tmp, new_len, 8);
+                content
             };
             // SemFS journal (write-through): this path mutates content
             // through get_mut(), bypassing registry::insert — so append
@@ -4053,6 +4071,7 @@ fn handle_dns_resolve(host_ptr: u64, host_len: u64) -> u64 {
         return u64::MAX;
     }
     if host_len == 0 || host_len > 255 { return u64::MAX; }
+    crate::platform::get().clear_abort();
     let host = match unsafe { read_caller_str(host_ptr, host_len) } {
         Some(s) => s,
         None => return u64::MAX,
@@ -4076,6 +4095,7 @@ fn handle_tcp_connect(ipv4_be: u64, port: u64) -> u64 {
         return u64::MAX;
     }
     if !crate::net::is_initialized() { return u64::MAX; }
+    crate::platform::get().clear_abort();
     {
         let mut net_tcp = NET_TCP.lock();
         if net_tcp.is_some() { return u64::MAX; } // one connection at a time
@@ -4098,7 +4118,7 @@ fn handle_tcp_connect(ipv4_be: u64, port: u64) -> u64 {
 /// One poll, then report the socket state — lets the shim drive the
 /// handshake from user space.
 fn handle_tcp_state(fd: u64) -> u64 {
-    if fd != NET_FD { return u64::MAX; }
+    if fd != NET_FD || crate::platform::get().abort_requested() { return u64::MAX; }
     {
         let net_tcp = NET_TCP.lock();
         let stream = match net_tcp.as_ref() { Some(s) => s, None => return u64::MAX };
@@ -4113,7 +4133,9 @@ fn handle_tcp_state(fd: u64) -> u64 {
 /// (nothing ready) / u64::MAX. Single poll + one recv attempt.
 fn handle_tcp_read(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
     use crate::net::TcpError;
-    if fd != NET_FD || buf_len == 0 { return u64::MAX; }
+    if fd != NET_FD || buf_len == 0 || crate::platform::get().abort_requested() {
+        return u64::MAX;
+    }
     let buf = match unsafe { caller_slice_mut(buf_ptr, buf_len) } {
         Some(b) => b,
         None => return u64::MAX,
@@ -4134,7 +4156,9 @@ fn handle_tcp_read(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
 /// SYS_TCP_WRITE(fd, buf_ptr, buf_len) → n / NET_WOULDBLOCK / u64::MAX.
 /// Single send attempt + one poll to push it onto the wire.
 fn handle_tcp_write(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
-    if fd != NET_FD || buf_len == 0 { return u64::MAX; }
+    if fd != NET_FD || buf_len == 0 || crate::platform::get().abort_requested() {
+        return u64::MAX;
+    }
     let buf = match unsafe { read_caller_slice(buf_ptr, buf_len) } {
         Some(b) => b,
         None => return u64::MAX,

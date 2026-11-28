@@ -19,6 +19,14 @@ use alloc::vec::Vec;
 
 use kernel_core::syscall::{dispatch, numbers::*, StatX};
 
+#[cfg(feature = "agent-checkpoints")]
+fn checkpoint() {
+    crate::logfile::run();
+}
+
+#[cfg(not(feature = "agent-checkpoints"))]
+fn checkpoint() {}
+
 /// A conversation turn. `content` is already-formatted JSON for the content
 /// array of one message (text block, or a tool_result block).
 pub struct Message {
@@ -161,20 +169,24 @@ pub fn model_name() -> &'static str {
     )
 }
 
-/// Resolve the configured endpoint host to an IP. DNS first; if that fails we
-/// only have a hardcoded fallback for the real Anthropic API (its IP was
-/// captured for the SLIRP-era demos) — a custom provider must resolve via DNS,
-/// so this returns `None` there rather than connecting to the wrong host.
+/// Resolve the configured endpoint host to an IP, caching the first successful
+/// lookup. If DNS fails, only the real Anthropic API has a hardcoded fallback.
+static ENDPOINT_IP: spin::Mutex<Option<kernel_core::net::Ipv4Address>> =
+    spin::Mutex::new(None);
+
 fn resolve_endpoint() -> Option<kernel_core::net::Ipv4Address> {
     use kernel_core::net::Ipv4Address;
-    let host = endpoint_host();
-    if let Some(ip) = kernel_core::net::resolve(host) {
+    if let Some(ip) = *ENDPOINT_IP.lock() {
         return Some(ip);
     }
-    if host == "api.anthropic.com" {
-        return Some(Ipv4Address::new(160, 79, 104, 10));
-    }
-    None
+    let host = endpoint_host();
+    let ip = match kernel_core::net::resolve(host) {
+        Some(ip) => Some(ip),
+        None if host == "api.anthropic.com" => Some(Ipv4Address::new(160, 79, 104, 10)),
+        None => None,
+    };
+    *ENDPOINT_IP.lock() = ip;
+    ip
 }
 
 /// What the model asked for in a response: free text and/or one tool call.
@@ -217,9 +229,9 @@ pub fn tools_json() -> &'static str {
         "\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
         "{\"name\":\"write_file\",\"description\":\"Write contents to a file (creates/overwrites by default). Keep each call under ~2000 chars of content; for bigger files pass \\\"append\\\":true to append a chunk to the existing end instead of truncating.\",",
         "\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"append\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}},",
-        "{\"name\":\"bash\",\"description\":\"Run a command in the sem-sh shell and return its stdout. Supports ; sequencing, | pipes, < > >> redirection, $VAR, and builtins: echo, pwd, cd, ls, cat, grep PATTERN [file], which, env, true, false, ps (tasks+tiers), free (heap), uptime, netinfo (network/NIC diagnostics), fetch URL (HTTP GET), ask QUESTION. External programs run from /bin (PATH also includes /apps), so an ELF the agent compiles into /apps runs by name.\",",
+        "{\"name\":\"bash\",\"description\":\"Run one command in a fresh sem-sh shell and return its output plus exit status. cd and environment changes do NOT persist between calls; use absolute paths or chain commands with &&. Supports ; sequencing, | pipes, < > >> redirection, $VAR, and builtins: echo, pwd, cd, ls, cat, grep PATTERN [file], which, env, true, false, ps (tasks+tiers), free (heap), uptime, netinfo (network/NIC diagnostics), fetch URL (HTTP GET), ask QUESTION. External programs run from /bin (PATH also includes /apps), so an ELF the agent compiles into /apps runs by name.\",",
         "\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}},",
-        "{\"name\":\"compile\",\"description\":\"Compile a Rust source file to a runnable ELF with the on-device compiler (semos-rustc, Cranelift backend) and return the compiler's output. Provide source and out; out defaults to source with .rs replaced by .elf. The result is a no_std/no_main SemOS program: write it to /apps/<name>.elf and it runs from the shell as <name>.\",",
+        "{\"name\":\"compile\",\"description\":\"Compile a no_std/no_main Rust source file to a runnable ELF with the on-device semos-rustc compiler. Always provide source and out. To run the program by a bare shell name, use out=/apps/<name> with no .elf suffix, then run <name>. If out has a suffix, run that exact path instead. The result includes compiler output, exit status, and any timeout.\",",
         "\"input_schema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"}},\"required\":[\"source\"]}}",
         "]"
     )
@@ -304,6 +316,23 @@ pub fn build_query(model: &str, max_tokens: u32, system: &str, messages: &[Messa
 /// Find the value of a JSON string field `"key":"value"` starting from `from`.
 /// Returns (value, index just past the closing quote). Handles `\"` escapes.
 fn scan_string_field(s: &[u8], key: &str, from: usize) -> Option<(String, usize)> {
+    fn hex4(s: &[u8]) -> Option<u32> {
+        if s.len() < 4 {
+            return None;
+        }
+        let mut value = 0u32;
+        for &b in &s[..4] {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return None,
+            };
+            value = (value << 4) | digit;
+        }
+        Some(value)
+    }
+
     let pat = format!("\"{}\"", key);
     let pat = pat.as_bytes();
     let mut i = from;
@@ -324,21 +353,55 @@ fn scan_string_field(s: &[u8], key: &str, from: usize) -> Option<(String, usize)
                 match s[j] {
                     b'\\' if j + 1 < s.len() => {
                         let e = s[j + 1];
+                        if e == b'u' {
+                            let first = hex4(s.get(j + 2..j + 6)?)?;
+                            j += 6;
+                            let codepoint = if (0xD800..=0xDBFF).contains(&first) {
+                                if s.get(j..j + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                let second = hex4(s.get(j + 2..j + 6)?)?;
+                                if !(0xDC00..=0xDFFF).contains(&second) {
+                                    return None;
+                                }
+                                j += 6;
+                                0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+                            } else if (0xDC00..=0xDFFF).contains(&first) {
+                                return None;
+                            } else {
+                                first
+                            };
+                            out.push(char::from_u32(codepoint)?);
+                            continue;
+                        }
                         match e {
                             b'n' => out.push('\n'),
                             b'r' => out.push('\r'),
                             b't' => out.push('\t'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000c}'),
                             b'"' => out.push('"'),
                             b'\\' => out.push('\\'),
                             b'/' => out.push('/'),
-                            other => out.push(other as char),
+                            _ => return None,
                         }
                         j += 2;
                     }
                     b'"' => return Some((out, j + 1)),
-                    c => {
+                    c if c < 0x80 => {
                         out.push(c as char);
                         j += 1;
+                    }
+                    _ => {
+                        let width = match s[j] {
+                            0xC2..=0xDF => 2,
+                            0xE0..=0xEF => 3,
+                            0xF0..=0xF4 => 4,
+                            _ => return None,
+                        };
+                        let text = core::str::from_utf8(s.get(j..j + width)?).ok()?;
+                        out.push_str(text);
+                        j += width;
                     }
                 }
             }
@@ -521,7 +584,7 @@ pub fn send_over_tls(request: &[u8], resp_out: &mut [u8]) -> Result<usize, &'sta
     // read) without grinding — a *failing* attempt can sit on the 30 s recv idle
     // timeout, so a high cap turns a bad-luck streak into a multi-minute stall.
     // The residual flake (rare total failure) is the documented single-socket
-    // limitation; the real fix is a socket pool / HTTP keep-alive.
+    // limitation; a proper connection pool can address it later.
     const MAX_ATTEMPTS: u32 = 3;
     let mut last_err = "no attempt";
     for attempt in 1..=MAX_ATTEMPTS {
@@ -622,9 +685,16 @@ impl Session {
     pub fn open() -> Result<Self, &'static str> {
         let mut s = Session { connected: false };
         for attempt in 1..=3 {
+            if crate::keyboard::abort_requested()
+                || crate::keyboard::SKIP_DEMOS.load(core::sync::atomic::Ordering::Relaxed)
+            {
+                return Err("aborted by user (Ctrl+C/Esc)");
+            }
             crate::println!("    [tls] session connect attempt {}...", attempt);
+            checkpoint();
             if s.connect() {
                 crate::println!("    [tls] session established (keep-alive)");
+                checkpoint();
                 return Ok(s);
             }
             for _ in 0..200 {
@@ -645,6 +715,8 @@ impl Session {
                 return false;
             }
         };
+        crate::println!("    [tls] endpoint resolved, starting handshake");
+        checkpoint();
         configure_global(ip, Self::PORT);
         unsafe {
             let mut t = global_tls_transport();
@@ -661,6 +733,8 @@ impl Session {
     fn force_close(&mut self) {
         use kernel_core::llm::transport::NetworkTransport;
         use kernel_core::tls::transport_tls::global_tls_transport;
+        crate::println!("    [tls] closing session");
+        checkpoint();
         unsafe {
             global_tls_transport().close();
         }
@@ -668,6 +742,11 @@ impl Session {
         for _ in 0..200 {
             kernel_core::net::poll();
         }
+        // Give the local socket teardown time to settle before allocating a
+        // replacement connection. Poll counts are not a delay.
+        let _ = dispatch(SYS_SLEEP, 31, 0, 0, 0);
+        crate::println!("    [tls] session closed");
+        checkpoint();
     }
 
     /// Send one request and read one complete response over the live
@@ -680,6 +759,12 @@ impl Session {
         // recv error, not a slow timeout), so retrying is cheap. Once a turn
         // succeeds, subsequent turns reuse the live connection with no reconnect.
         for attempt in 1..=4 {
+            if crate::keyboard::abort_requested()
+                || crate::keyboard::SKIP_DEMOS.load(core::sync::atomic::Ordering::Relaxed)
+            {
+                self.force_close();
+                return Err("aborted by user (Ctrl+C/Esc)");
+            }
             if !self.connected && !self.connect() {
                 last_err = "reconnect failed";
                 for _ in 0..200 {
@@ -703,6 +788,8 @@ impl Session {
         use kernel_core::tls::transport_tls::global_tls_transport;
         unsafe {
             let mut t = global_tls_transport();
+            crate::println!("    [tls] sending {} B (keep-alive)", request.len());
+            checkpoint();
             // Send the whole request on the live connection.
             let mut sent = 0;
             while sent < request.len() {
@@ -716,6 +803,7 @@ impl Session {
                 }
             }
             crate::println!("    [tls] sent {} B (keep-alive), receiving framed...", sent);
+            checkpoint();
             // Read exactly one framed response; the connection stays OPEN. We
             // return the instant the body is complete — no trailing recv that
             // would block on the idle timeout (the read-until-EOF path's cost).
@@ -723,6 +811,7 @@ impl Session {
             for _ in 0..256 {
                 if response_complete(&resp_out[..got]) {
                     crate::println!("    [tls] framed response: {} B (conn kept alive)", got);
+                    checkpoint();
                     return Ok(got);
                 }
                 if got == resp_out.len() {
@@ -740,6 +829,10 @@ impl Session {
                     }
                     Ok(n) => got += n,
                     Err(_) => {
+                        crate::println!(
+                            "    [tls] post-handshake error: {:?}",
+                            kernel_core::tls::transport_tls::TlsTransport::last_io_error()
+                        );
                         self.connected = false;
                         return Err("recv failed");
                     }
@@ -749,7 +842,7 @@ impl Session {
         }
     }
 
-    /// Tear the session down (close_notify + socket release). Idempotent.
+    /// Tear the session down immediately. Idempotent.
     pub fn close(&mut self) {
         if self.connected {
             self.force_close();
@@ -838,28 +931,55 @@ const RESP_CAP: usize = 65536;
 /// paragraph exists because the whole file content rides in ONE tool-call
 /// response — a >RESP_CAP response truncates and kills the turn.
 const AGENT_SYSTEM: &str = "You are the resident agent of Semantic OS, a bare-metal \
-Rust operating system. You act by calling tools: read_file, write_file, bash (the \
-sem-sh shell), and compile. Work in small concrete steps — inspect with \
-bash/read_file before you change anything, and verify your work after. Paths are \
-absolute (e.g. /apps/foo). You can extend the OS: to add a program, write a \
-no_std/no_main Rust source (e.g. write_file /apps/foo.rs), compile it (compile \
-source=/apps/foo.rs), then run it from the shell by name (bash foo) — semos-rustc \
-emits a runnable ELF. \
-semos-rustc is a MINIMAL compiler: integer math only, and no '/' or '%' operators \
-(use power-of-two shifts and masks instead); no indexing that could panic (fixed \
-arrays with mask-wrapped indices, no slice[i] on runtime i); no inline asm; no \
-closures; no String/Vec/heap — 'static mut' state only. A complete known-good \
-game written in exactly this shape is at /templates/snake.rs — ALWAYS read it \
-first when writing or modifying a program, and stay in its shape. \
-write_file sends the whole 'content' in one response, so keep each write under \
-~2000 characters: for a bigger file, write the first chunk normally, then send \
-the rest in chunks with \"append\":true. When the task is complete, reply with \
-a short plain-text summary and no further tool call; that ends your turn.";
+Rust operating system. SemOS is NOT Linux: do not assume /home, /root, /usr, /etc, \
+or a host project checkout exists. Start with `bash ls /`, and use only paths you \
+have confirmed with ls or a successful file operation. Never invent directories. \
+Every bash call is a fresh shell: cd and environment changes do not persist, so \
+use absolute paths or chain related commands with && in one call. The shell has \
+no head, wc, ls -la, grep flags, or /dev/null. Use only ls [dir], cat [file], and \
+grep PATTERN [file]. You act by calling read_file, write_file, bash, and compile. \
+Work in small concrete steps, \
+and treat tool errors as facts: change the command or path instead of repeating \
+the same failed call. To add a program, write no_std/no_main Rust source such as \
+/apps/foo.rs, compile with source=/apps/foo.rs and out=/apps/foo, then verify with \
+`bash foo`. If out ends in .elf, run that exact path instead; foo and foo.elf are \
+different files. Create the requested implementation yourself. Do not read example \
+programs or search for a finished version unless the user asks for references. \
+semos-rustc is MINIMAL: integer \
+math only, and no '/' or '%' operators (use power-of-two shifts and masks instead); \
+no indexing that could panic (fixed arrays with mask-wrapped indices, no slice[i] \
+on runtime i); no inline asm; no closures; no String/Vec/heap — 'static mut' state \
+only. Keep each write_file under ~2000 characters; append later chunks with \
+\"append\":true. Compile and smoke-test the finished program. When the task is \
+complete or blocked by a real tool error, stop with a short plain-text summary \
+and no further tool call.";
 
-/// The loop runs until the model finishes (a text turn with no tool_use). There
-/// is no artificial turn cap: tools are tier-clamped so an agent that loops only
-/// spends model tokens, it can't escalate. (A manual keypress-interrupt is a
-/// planned follow-up alongside the TUI scrollback work.)
+const MAX_AGENT_TURNS: u32 = 32;
+const MAX_IDENTICAL_TOOL_CALLS: u32 = 3;
+
+#[derive(Default)]
+pub(crate) struct ToolLoopGuard {
+    last_name: String,
+    last_input: String,
+    repeats: u32,
+}
+
+impl ToolLoopGuard {
+    pub(crate) fn record(&mut self, name: &str, input: &str) -> bool {
+        if self.last_name == name && self.last_input == input {
+            self.repeats += 1;
+        } else {
+            self.last_name = String::from(name);
+            self.last_input = String::from(input);
+            self.repeats = 1;
+        }
+        self.repeats <= MAX_IDENTICAL_TOOL_CALLS
+    }
+}
+
+/// The loop ends on a final text response, a user interrupt, a transport/tool
+/// error, or a repeat/turn guard. The guards stop a confused model from burning
+/// tokens forever; security tiers independently limit what its tools may access.
 
 /// A sink for live progress from `run_agent`, so the same loop core can render
 /// into the framebuffer TUI (interactive terminal) or, later, a byte buffer /
@@ -890,12 +1010,27 @@ struct TuiReporter<'a> {
 }
 impl<'a> AgentReporter for TuiReporter<'a> {
     fn on_text(&mut self, text: &str) {
+        crate::println!("    [agent] text: {}", text);
+        checkpoint();
         self.tui.push_assistant(text);
     }
     fn on_tool_call(&mut self, name: &str, input_json: &str) {
+        crate::println!("    [agent] tool call: {} {}", name, input_json);
+        checkpoint();
         self.tui.push_tool_call(name, input_json);
     }
     fn on_tool_result(&mut self, result: &str) {
+        let mut end = result.len().min(2048);
+        while !result.is_char_boundary(end) {
+            end -= 1;
+        }
+        crate::println!(
+            "    [agent] tool result: {} B: {}{}",
+            result.len(),
+            &result[..end],
+            if end < result.len() { "…[truncated in log]" } else { "" }
+        );
+        checkpoint();
         self.tui.push_tool_result(result);
     }
     fn on_status(&mut self, status: &str) {
@@ -903,6 +1038,8 @@ impl<'a> AgentReporter for TuiReporter<'a> {
         self.tui.push_activity_status(status);
     }
     fn on_error(&mut self, msg: &str) {
+        crate::println!("    [agent] error: {}", msg);
+        checkpoint();
         self.tui.push_error(msg);
     }
 }
@@ -913,17 +1050,26 @@ impl<'a> AgentReporter for TuiReporter<'a> {
 ///   send(goal + tools) → parse → if tool_use { run it, append the assistant
 ///   tool_use turn + the tool_result turn, loop } else { done, return the text }
 ///
-/// Runs until the model returns a text turn with no tool_use (no artificial cap:
-/// tools are tier-clamped, so a looping agent only burns tokens, not access).
-/// Reuses the one keep-alive `Session` for every turn (the connection survives
-/// between requests), so a whole task is one TLS handshake. Live progress flows
-/// through `rep`; the final assistant text (or an error line) is returned.
+/// Runs until the model returns a text turn with no tool_use, the user aborts,
+/// or the repeat/turn guards stop a non-productive conversation.
+/// Each request uses `Connection: close` and the one-shot transport, avoiding
+/// keep-alive desynchronization on large multi-turn tool conversations. Live
+/// progress flows through `rep`; the final assistant text (or an error line) is returned.
 ///
 /// SECURITY: tools are tier-clamped. `bash` runs in a shell spawned at tier 0
 /// (Public), and `read_file`/`write_file` are clamped to `AGENT_TIER` (Public) by
 /// `agent_may_access`, so the agent can only touch Public objects even though
 /// those tools execute in (higher-clearance) kernel context.
 pub fn run_agent(goal: &str, rep: &mut dyn AgentReporter) -> String {
+    let mut history = Vec::new();
+    run_agent_with_history(goal, &mut history, rep)
+}
+
+fn run_agent_with_history(
+    goal: &str,
+    msgs: &mut Vec<Message>,
+    rep: &mut dyn AgentReporter,
+) -> String {
     let key = api_key();
     if key.is_empty() {
         let m = "agent: no ANTHROPIC_KEY configured in this build";
@@ -937,19 +1083,9 @@ pub fn run_agent(goal: &str, rep: &mut dyn AgentReporter) -> String {
     }
 
     let model = model_name();
-    // The running transcript. Grows by two turns per tool call (the assistant's
-    // tool_use, then our tool_result) so the model always sees the full history.
-    let mut msgs: Vec<Message> = Vec::new();
+    // The interactive caller retains this transcript between goals. It grows by
+    // two turns per tool call so the model always sees the full history.
     msgs.push(Message::text("user", goal));
-
-    let mut session = match Session::open() {
-        Ok(s) => s,
-        Err(e) => {
-            let m = format!("agent: connection failed ({})", e);
-            rep.on_error(&m);
-            return m;
-        }
-    };
 
     // Fixed transport buffers on the heap (see `ask`): this runs under the
     // fullscreen TUI, so large stack arrays risk the layout-sensitive overflow.
@@ -963,25 +1099,31 @@ pub fn run_agent(goal: &str, rep: &mut dyn AgentReporter) -> String {
     crate::keyboard::clear_abort();
 
     let mut turn: u32 = 0;
+    let mut loop_guard = ToolLoopGuard::default();
     loop {
-        // Ctrl+C between turns (and on entry) → stop cleanly, closing the session.
-        if crate::keyboard::abort_requested() {
-            session.close();
-            let m = format!("agent: aborted by user (Ctrl+C) after {} turn(s)", turn);
+        // Ctrl+C / Esc between turns (and on entry) → stop cleanly.
+        if crate::keyboard::abort_requested()
+            || crate::keyboard::SKIP_DEMOS.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            let m = format!("agent: aborted by user (Ctrl+C/Esc) after {} turn(s)", turn);
+            rep.on_error(&m);
+            return m;
+        }
+        if turn >= MAX_AGENT_TURNS {
+            let m = format!("agent: stopped after {} turns without completing the task", turn);
             rep.on_error(&m);
             return m;
         }
         turn += 1;
         rep.on_status("thinking");
         let req = build_request(model, 1024, AGENT_SYSTEM, &msgs);
-        let http = build_http_request(&req, key, true);
+        let http = build_http_request(&req, key, false);
 
-        let n = match session.request(http.as_bytes(), &mut resp[..]) {
+        let n = match send_over_tls(http.as_bytes(), &mut resp[..]) {
             Ok(n) => n,
             Err(e) => {
                 let m = format!("agent: request failed on turn {} ({})", turn, e);
                 rep.on_error(&m);
-                session.close();
                 return m;
             }
         };
@@ -991,7 +1133,6 @@ pub fn run_agent(goal: &str, rep: &mut dyn AgentReporter) -> String {
         // than we can hold — the JSON is cut mid-stream and any parse would
         // hallucinate a partial tool call. Fail loud with the real reason.
         if n == resp.len() || bn == body.len() {
-            session.close();
             let m = format!(
                 "agent: response exceeded {} bytes on turn {} (truncated) — the model must write files in smaller chunks",
                 RESP_CAP, turn
@@ -1012,12 +1153,25 @@ pub fn run_agent(goal: &str, rep: &mut dyn AgentReporter) -> String {
 
         match parsed.tool_use {
             Some(tu) => {
+                if !loop_guard.record(&tu.name, &tu.input_json) {
+                    let m = format!(
+                        "agent: stopped repeated tool loop ({} {})",
+                        tu.name, tu.input_json
+                    );
+                    rep.on_error(&m);
+                    return m;
+                }
                 // Replay the assistant's tool_use turn verbatim (the API requires
                 // the tool_use to precede its tool_result), run the tool, then
                 // feed the result back as a user turn for the next iteration.
                 rep.on_status(&tu.name);
                 rep.on_tool_call(&tu.name, &tu.input_json);
+                let fullscreen = crate::FULLSCREEN_APP_ACTIVE.load(core::sync::atomic::Ordering::Relaxed);
                 let result = run_tool(&tu.name, &tu.input_json);
+                if fullscreen {
+                    crate::FULLSCREEN_APP_ACTIVE.store(true, core::sync::atomic::Ordering::Relaxed);
+                    crate::tty::SUPPRESS_TTY_FB_ECHO.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
                 rep.on_tool_result(&result);
                 msgs.push(Message::assistant_tool_use(&tu));
                 msgs.push(Message::tool_result(&tu.id, &result));
@@ -1025,13 +1179,13 @@ pub fn run_agent(goal: &str, rep: &mut dyn AgentReporter) -> String {
             }
             None => {
                 // No tool call: the model is done (or produced only text).
-                session.close();
                 if final_text.is_empty() {
                     let status = http_status(&resp[..n]).unwrap_or(0);
                     let m = format!("agent: no answer (HTTP {})", status);
                     rep.on_error(&m);
                     return m;
                 }
+                msgs.push(Message::text("assistant", &final_text));
                 return final_text;
             }
         }
@@ -1073,16 +1227,30 @@ pub fn run_interactive(_flags: u64) -> u64 {
         tui.push_error("(no ANTHROPIC_KEY in this build — you can type, but acting needs a key)");
     }
 
+    crate::KERNEL_FULLSCREEN_APP_ACTIVE.store(true, Ordering::Relaxed);
     crate::FULLSCREEN_APP_ACTIVE.store(true, Ordering::Relaxed);
     // The TUI renders the typed line itself in its prompt pane — stop the
     // line discipline from also echoing it into the legacy fb console behind
     // the panes (that's the "typed text appears twice" artifact).
     crate::tty::SUPPRESS_TTY_FB_ECHO.store(true, Ordering::Relaxed);
+    crate::keyboard::clear_abort();
+    crate::keyboard::SKIP_DEMOS.store(false, Ordering::Relaxed);
 
+    let mut history: Vec<Message> = Vec::new();
     loop {
         tui.set_status("ready");
+        crate::println!(
+            "    [agent] prompt ready (IF={})",
+            x86_64::instructions::interrupts::are_enabled() as u8,
+        );
+        checkpoint();
         let mut qbuf = [0u8; 512];
-        let n = tui.read_line(&mut qbuf);
+        let n = match tui.read_line(&mut qbuf) {
+            crate::tui::ReadLineResult::Line(n) => n,
+            crate::tui::ReadLineResult::Abort => break,
+        };
+        crate::println!("    [agent] prompt input returned");
+        checkpoint();
         let q = core::str::from_utf8(&qbuf[..n]).unwrap_or("").trim();
         if q.is_empty() {
             // Empty line (user just hit Enter): show the prompt again but don't
@@ -1093,20 +1261,26 @@ pub fn run_interactive(_flags: u64) -> u64 {
         if q.eq_ignore_ascii_case("exit") || q.eq_ignore_ascii_case("quit") {
             break;
         }
+        crate::println!("    [agent] goal: {}", q);
+        checkpoint();
         tui.push_user(q);
         if !have_key {
             tui.push_error("can't reach Claude: no ANTHROPIC_KEY baked into this build");
             continue;
         }
-        // Drive the full agentic tool loop. `run_agent` renders every turn —
-        // assistant text, tool calls, tool results — through the reporter as it
-        // goes, so the return value is already on screen; we discard it here.
+        // Keep the transcript across prompts so "continue" resumes the same
+        // task after a completed turn or a transport failure.
         let mut rep = TuiReporter { tui: &mut *tui };
-        let _ = run_agent(q, &mut rep);
+        let _ = run_agent_with_history(q, &mut history, &mut rep);
+        crate::println!("    [agent] run returned");
+        checkpoint();
     }
 
+    crate::KERNEL_FULLSCREEN_APP_ACTIVE.store(false, Ordering::Relaxed);
     crate::FULLSCREEN_APP_ACTIVE.store(false, Ordering::Relaxed);
     crate::tty::SUPPRESS_TTY_FB_ECHO.store(false, Ordering::Relaxed);
+    crate::keyboard::clear_abort();
+    crate::keyboard::SKIP_DEMOS.store(false, Ordering::Relaxed);
     // Tear down the overlay so the shell prompt resumes on a clean screen.
     crate::framebuffer::clear();
     0
@@ -1228,7 +1402,7 @@ fn compile_source(source: &str, out: Option<&str>) -> String {
     if !agent_may_access(out) {
         return String::from("error: denied: output exceeds agent tier (Public)");
     }
-    run_bash(&format!("/bin/semos-rustc {} -o {}", source, out))
+    run_bash_with_timeout(&format!("/bin/semos-rustc {} -o {}", source, out), 12000)
 }
 
 /// Pull a string field out of a small JSON object (the tool input).
@@ -1269,6 +1443,10 @@ fn field_bool(obj_json: &str, key: &str) -> bool {
 /// the child's slot while draining the pipe *interleaved* (the pipe is 4 KiB —
 /// draining as we go means a chatty command can't fill it and deadlock).
 fn run_bash(cmd: &str) -> String {
+    run_bash_with_timeout(cmd, 2000)
+}
+
+fn run_bash_with_timeout(cmd: &str, timeout_ticks: u64) -> String {
     use alloc::vec::Vec;
     use kernel_core::scheduler::{self, TaskState};
     use kernel_core::syscall::SpawnArgs;
@@ -1328,8 +1506,19 @@ fn run_bash(cmd: &str) -> String {
     let mut out = String::new();
     let mut buf = [0u8; 512];
     let mut polled = 0u64;
+    let mut aborted = false;
+    let mut timed_out = false;
+    let mut truncated = false;
+    let mut running = true;
+    let mut exit_code = None;
     const OUT_CAP: usize = 8192;
     loop {
+        if crate::keyboard::abort_requested()
+            || crate::keyboard::SKIP_DEMOS.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            aborted = true;
+            break;
+        }
         // The scheduler ran the child during the last sleep, so the current
         // slot is ours again — re-pin so FD ops keep resolving to us.
         kernel_core::process::set_kernel_task_id(Some(scheduler::current_task_index()));
@@ -1337,8 +1526,10 @@ fn run_bash(cmd: &str) -> String {
         let r = dispatch(SYS_READ, read_fd, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
         let got = if r == u64::MAX || r == u64::MAX - 1 { 0 } else { (r as usize).min(buf.len()) };
         if got > 0 {
-            out.push_str(&String::from_utf8_lossy(&buf[..got]));
-            if out.len() >= OUT_CAP {
+            let keep = got.min(OUT_CAP.saturating_sub(out.len()));
+            out.push_str(&String::from_utf8_lossy(&buf[..keep]));
+            if keep < got {
+                truncated = true;
                 break;
             }
             continue; // drain greedily before sleeping
@@ -1349,25 +1540,36 @@ fn run_bash(cmd: &str) -> String {
             None => true,
         };
         if exited {
+            running = false;
+            exit_code = cs.map(scheduler::task_exit_code);
             // Final drain of whatever is still buffered after exit.
             loop {
                 let r2 = dispatch(SYS_READ, read_fd, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
                 let g2 = if r2 == u64::MAX || r2 == u64::MAX - 1 { 0 } else { (r2 as usize).min(buf.len()) };
-                if g2 == 0 || out.len() >= OUT_CAP {
+                if g2 == 0 {
                     break;
                 }
-                out.push_str(&String::from_utf8_lossy(&buf[..g2]));
+                let keep = g2.min(OUT_CAP.saturating_sub(out.len()));
+                out.push_str(&String::from_utf8_lossy(&buf[..keep]));
+                if keep < g2 {
+                    truncated = true;
+                    break;
+                }
             }
             break;
         }
 
         let _ = dispatch(SYS_SLEEP, 1, 0, 0, 0);
         polled += 1;
-        if polled > 2000 {
-            break; // safety: never hang the boot on a stuck child
+        if polled >= timeout_ticks {
+            timed_out = true;
+            break;
         }
     }
 
+    if running && (aborted || timed_out || truncated) {
+        kill_process_tree(child);
+    }
     dispatch(SYS_CLOSE, read_fd, 0, 0, 0);
     dispatch(SYS_CLOSE, write_fd, 0, 0, 0);
 
@@ -1383,11 +1585,43 @@ fn run_bash(cmd: &str) -> String {
     }
 
     kernel_core::process::set_kernel_task_id(saved);
+    if aborted {
+        return format!("error: aborted by user (Ctrl+C/Esc)\n{}", out);
+    }
+    if timed_out {
+        return format!(
+            "error: command timed out after ~{} seconds; its process tree was killed\n{}",
+            timeout_ticks / 62, out
+        );
+    }
+    if truncated {
+        return format!("error: command output exceeded {} bytes and was truncated\n{}", OUT_CAP, out);
+    }
+    match exit_code {
+        Some(0) if out.is_empty() => String::from("command succeeded (exit status 0; no output)"),
+        Some(0) => {
+            out.push_str("\n[command exited with status 0]");
+            out
+        }
+        Some(code) => format!("command failed (exit status {})\n{}", code, out),
+        None if out.is_empty() => String::from("error: shell ended without an exit status; no output"),
+        None => format!("error: shell ended without an exit status\n{}", out),
+    }
+}
 
-    if out.is_empty() {
-        String::from("(no output)")
-    } else {
-        out
+fn kill_process_tree(pid: kernel_core::process::ProcessId) {
+    use kernel_core::scheduler::{self, TaskState};
+
+    let snapshot = kernel_core::process::get(pid).map(|p| (p.children, p.task_id));
+    let Some((children, slot)) = snapshot else { return };
+    for child in children.iter().filter_map(|c| *c) {
+        kill_process_tree(child);
+    }
+    dispatch(SYS_KILL, pid.0 as u64, 0, 0, 0);
+    if let Some(slot) = slot {
+        if scheduler::task_state(slot) == TaskState::Exited {
+            kernel_core::platform::get().reap_slot(slot);
+        }
     }
 }
 

@@ -40,6 +40,7 @@ pub fn send_udp(dest: Ipv4Address, port: u16, bytes: &[u8]) -> usize {
     }
     let remote = IpEndpoint::new(IpAddress::Ipv4(dest), port);
     let mut sent = 0usize;
+    let _net = super::state::lock();
     unsafe {
         let sockets = match super::state::sockets_mut() {
             Some(s) => s,
@@ -69,7 +70,7 @@ pub fn send_udp(dest: Ipv4Address, port: u16, bytes: &[u8]) -> usize {
                 // Poll so the datagram actually goes out (and ARP resolves on a
                 // cold send). A few polls is plenty on a LAN.
                 for _ in 0..64 {
-                    super::state::poll();
+                    super::state::poll_locked();
                 }
                 sent += pkt.len();
             }

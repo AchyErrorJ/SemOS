@@ -115,6 +115,16 @@ fn parse_target(s: &str) -> Option<([u8; 4], u16)> {
     Some((parse_ipv4(ip)?, port))
 }
 
+#[cfg(feature = "agent-checkpoints")]
+pub fn checkpoint() {
+    if let Some(target) = option_env!("SEMOS_NETLOG_TARGET") {
+        run(target.as_ptr() as u64, target.len() as u64);
+    }
+}
+
+#[cfg(not(feature = "agent-checkpoints"))]
+pub fn checkpoint() {}
+
 /// SYS_NETLOG entry point: drain the ring and UDP-send it to `target` ("a.b.c.d"
 /// or "a.b.c.d:port"). Runs in normal syscall context. Returns the number of
 /// bytes sent (0 if the log is empty, the stack is down, or the target is bad).

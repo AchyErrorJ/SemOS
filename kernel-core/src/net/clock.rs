@@ -12,11 +12,10 @@
 
 use smoltcp::time::Instant;
 
-/// Platform tick rate. The x86_64 APIC timer is configured for
-/// ~100 Hz today (one tick = 10 ms). If you re-tune the APIC init
-/// count, update this constant — it's the *only* place the rate lives
-/// in the network stack.
-const TICK_MS: i64 = 10;
+/// Milliseconds per scheduler tick. Keep this derived from the same constant
+/// used by sleep and timeout paths; the previous hardcoded 10 ms made network
+/// timers run about 1.6× too fast at the actual 62 Hz scheduler rate.
+const TICK_MS: i64 = (1000 / crate::scheduler::SCHEDULER_TICK_HZ) as i64;
 
 /// Current monotonic time as a smoltcp `Instant`. Safe to call from any
 /// context; reads the platform tick counter.

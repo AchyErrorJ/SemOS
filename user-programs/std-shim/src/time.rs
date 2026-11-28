@@ -1,8 +1,8 @@
 //! Minimal `std::time` — monotonic Instant + Duration over SYS_TIME.
 //!
-//! The kernel timer is 100 Hz (scheduler tick), so the underlying resolution
-//! is 10 ms. This API mirrors the std shape closely enough that ports from
-//! standard Rust code rarely need to change: `Instant::now()`,
+//! The kernel scheduler timer is approximately 62 Hz, so the underlying
+//! resolution is 16 ms. This API mirrors the std shape closely enough that
+//! ports from standard Rust code rarely need to change: `Instant::now()`,
 //! `instant.elapsed()`, `Duration::from_secs / from_millis / as_secs /
 //! as_millis`, and `Instant - Instant -> Duration` all behave the way a
 //! caller expects.
@@ -16,7 +16,7 @@ use crate::arch::{syscall0, SYS_TIME};
 const TICKS_PER_SEC: u64 = 62;
 const MILLIS_PER_TICK: u128 = 1000 / 62; // ~16 ms; loses precision but matches reality
 
-/// A span of time, internally stored as ticks (10 ms granularity).
+/// A span of time, internally stored as ticks (16 ms granularity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Duration {
     ticks: u64,

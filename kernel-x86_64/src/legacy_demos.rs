@@ -841,14 +841,25 @@ pub(crate) fn fb_drawing_demo() {
 
 /// Poll the USB HID keyboard once and feed any keystrokes into the TTY line
 /// discipline (`tty::input_push`) — the same entry the PS/2 ISR uses. Maps
-/// ASCII via `keycode_to_ascii` and the arrow keys to `ESC [ A/B/C/D` for the
-/// line editor. Call this in an interactive read loop (the TUI prompt) so USB
-/// keyboards work on metal; the PS/2 path is ISR-driven and needs no polling.
+/// ASCII via `keycode_to_ascii`, arrows to `ESC [ A/B/C/D`, and Ctrl+C/Escape
+/// to the global abort flags. Call this in interactive read and network-wait
+/// loops; the PS/2 path is ISR-driven and needs no polling.
 /// No-op (returns 0) if no HID device is enumerated (e.g. headless QEMU).
 pub fn pump_keyboard() -> usize {
     usb::xhci::poll_hid(|rep| {
         let shift = rep.shift_held();
+        let ctrl = rep.ctrl_held();
         for k in rep.pressed_keys() {
+            if k == 0x06 && ctrl {
+                keyboard::ABORT_REQUESTED.store(true, core::sync::atomic::Ordering::Relaxed);
+                tty::input_push(0x03);
+                continue;
+            }
+            if k == 0x29 {
+                keyboard::SKIP_DEMOS.store(true, core::sync::atomic::Ordering::Relaxed);
+                tty::input_push(0x1B);
+                continue;
+            }
             if let Some(c) = usb::hid::keycode_to_ascii(k, shift) {
                 tty::input_push(c);
             } else {

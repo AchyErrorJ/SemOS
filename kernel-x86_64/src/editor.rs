@@ -648,6 +648,7 @@ pub fn run(path: &str) -> u64 {
         return 1; // headless — nothing to draw
     }
 
+    crate::KERNEL_FULLSCREEN_APP_ACTIVE.store(true, Ordering::Relaxed);
     crate::FULLSCREEN_APP_ACTIVE.store(true, Ordering::Relaxed);
     let mut ed = Editor::load(path);
     ed.render();
@@ -679,6 +680,7 @@ pub fn run(path: &str) -> u64 {
         let _ = dispatch(SYS_SLEEP, 1, 0, 0, 0);
     }
 
+    crate::KERNEL_FULLSCREEN_APP_ACTIVE.store(false, Ordering::Relaxed);
     crate::FULLSCREEN_APP_ACTIVE.store(false, Ordering::Relaxed);
     fb::clear();
     0

@@ -267,6 +267,9 @@ impl TlsTransport {
     fn poll_to_terminal(&self, stream: &TcpStream) -> TcpState {
         let start = crate::platform::ticks();
         loop {
+            if crate::platform::get().abort_requested() {
+                return TcpState::Closed;
+            }
             net::poll();
             let s = stream.state();
             match s {
@@ -370,6 +373,7 @@ impl NetworkTransport for TlsTransport {
                 self.conn = Some(conn);
                 self.connected = true;
                 unsafe { TLS_BUFFERS_IN_USE = true; }
+                *LAST_IO_ERROR.lock() = None;
                 Ok(())
             }
             Err(e) => {
@@ -411,11 +415,9 @@ impl NetworkTransport for TlsTransport {
 
     fn close(&mut self) {
         if let Some(conn) = self.conn.take() {
-            // Send a close_notify alert; ignore errors (we're tearing
-            // down anyway). embedded-tls's close() takes the underlying
-            // socket back out via destruct, but we don't need the
-            // socket — let Drop release it.
-            let _ = conn.close();
+            // close_notify flushes and performs blocking socket writes. A
+            // teardown must not wait on the peer; dropping releases the socket.
+            drop(conn);
         }
         self.connected = false;
         unsafe { TLS_BUFFERS_IN_USE = false; }

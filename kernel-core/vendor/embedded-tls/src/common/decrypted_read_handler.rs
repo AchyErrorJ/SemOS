@@ -46,7 +46,7 @@ impl DecryptedReadHandler<'_> {
                     *self.is_open = false;
                     Err(TlsError::ConnectionClosed)
                 } else {
-                    Err(TlsError::InternalError)
+                    Err(TlsError::HandshakeAborted(alert.level, alert.description))
                 }
             }
             ServerRecord::ChangeCipherSpec(_) => Err(TlsError::InternalError),
