@@ -27,10 +27,10 @@
 //! `SRBL_*` state constants re-export the crate values under the M22a names
 //! main.rs and the harness logs already speak; `JOURNAL_LOG_CAP` the same.
 //!
-//! ## Disk layout on the persistence disk
-//! (virtio0 in QEMU, SemOS-media usb0 on bare metal — `persist_disk()` in
-//! main.rs; all fixed compile-time LBAs — no write-target arithmetic anywhere,
-//! closing threat vector 4):
+//! ## Layout in the selected persistence region
+//! (`persist_disk()` chooses a bounded GPT SEMOS_STATE partition or legacy raw
+//! media; all LBAs below are relative to that region — no unbounded write-target
+//! arithmetic anywhere, closing threat vector 4):
 //!
 //! ```text
 //!   LBA 16              semos-pkg registry mirror (SEMREG01, M43/M44)
@@ -246,6 +246,7 @@ pub const REBUILD_OP_BOOT_NEXT: u64 = 3;
 pub const REBUILD_OP_KEEP: u64 = 4;
 pub const REBUILD_OP_REVERT: u64 = 5;
 pub const REBUILD_OP_STAGE_KERNEL: u64 = 6;
+pub const REBUILD_OP_FETCH: u64 = 7;
 
 fn print_status() {
     match load_record() {
@@ -501,7 +502,7 @@ fn do_revert() -> u64 {
 }
 
 /// SYS_REBUILD backing. Console gate for mutations is at the dispatcher.
-pub fn run_rebuild(op: u64) -> u64 {
+pub fn run_rebuild(op: u64, spec: Option<&str>) -> u64 {
     match op {
         REBUILD_OP_STATUS => {
             print_status();
@@ -512,6 +513,23 @@ pub fn run_rebuild(op: u64) -> u64 {
         REBUILD_OP_BOOT_NEXT => do_boot_next(),
         REBUILD_OP_KEEP => do_keep(),
         REBUILD_OP_REVERT => do_revert(),
+        REBUILD_OP_FETCH => match (dev(), spec) {
+            (Some(disk), Some(spec)) => match crate::rebuild_fetch::fetch(disk, spec) {
+                Ok(()) => 0,
+                Err(error) => {
+                    crate::println!("rebuild: fetch: {}", error);
+                    u64::MAX
+                }
+            },
+            (None, _) => {
+                crate::println!("rebuild: fetch: no persistence disk");
+                u64::MAX
+            }
+            (_, None) => {
+                crate::println!("rebuild: usage: rebuild fetch <http-url> <tag> <sha256-prefix>");
+                u64::MAX
+            }
+        },
         _ => {
             crate::println!("rebuild: unknown op {}", op);
             u64::MAX

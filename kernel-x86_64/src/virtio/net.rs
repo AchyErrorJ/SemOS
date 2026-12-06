@@ -167,7 +167,7 @@ const BUFFER_SIZE: usize = 2048;
 
 /// Number of RX buffers we pre-post to the device. The device fills
 /// them as packets arrive; we re-post each one after we drain it.
-const RX_BUFFER_COUNT: usize = 16;
+const RX_BUFFER_COUNT: usize = 256;
 
 #[repr(C, align(4096))]
 struct RxStorage([[u8; BUFFER_SIZE]; RX_BUFFER_COUNT]);

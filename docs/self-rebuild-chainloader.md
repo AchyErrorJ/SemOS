@@ -2,6 +2,17 @@
 
 Status: IMPLEMENTED, DEMO 102 QEMU-verified 2026-11-05 and T540p metal-verified
 2026-11-10 (METAL-B promoted; METAL-SAB automatically reverted to METAL-B).
+GPT `SEMOS_STATE` support was added 2026-12-03: all LBAs below are relative to
+that partition when present; the chainstub and kernel apply the same base and
+bounds. Legacy whole-disk SemOS media remains supported. QEMU verification
+staged B from ESP A, chainloaded trial B from the GPT partition, and promoted it.
+A `rebuild fetch <http-url> <tag> <sha256-prefix>` delivery path was added 2026-12-05:
+HTTP 200 and Content-Length are required, the drop-zone header is invalidated
+before transfer, and ELF + the supplied 12–64 character SHA-256 prefix must
+verify before the header commits.
+QEMU validation downloaded a 108.7 MB candidate, staged and armed it, then
+chainloaded and promoted it (DEMO 94/102a). Bulk TCP uses 32-frame bursts,
+256 virtio RX buffers, and a 256 KiB receive window.
 M22a machinery (slot state machine,
 hash-bound vouch, trial/health/keep/auto-revert) is shipped and QEMU-verified
 (DEMO 94/95/96/100). M22b makes the boot switch in self-rebuild-design.md §3
@@ -35,12 +46,13 @@ kernel. The boot switch becomes identical on QEMU and the T540p.
    generation wins, CRC32, unknown version read-only) exists precisely so a
    stage that reads **no filesystem** can decide which kernel to load
    (self-rebuild-design.md §2).
-5. The slot regions are on the **SemOS media disk** — virtio0 in QEMU
-   (`rebuild-disk.img`, 512 MiB), the Kingston stick (usb0) on the T540p.
-   `persist_disk()` in `main.rs:3547` picks virtio0/usb0; the record and
-   slots are already addressed by fixed compile-time LBAs (`rebuild.rs:30-35`):
-   record 8190/8191, slot A 262144, slot B 524288, drop zone 786432.
-   Nothing in the boot ESP is involved, and M22b adds no new LGAs.
+5. The slot regions are in the **SemOS persistence region** — a bounded GPT
+   `SEMOS_STATE` partition when present, otherwise legacy raw virtio/USB media.
+   `persist_disk()` selects that region; the record and slots use fixed
+   compile-time LBAs relative to it (`rebuild.rs:30-35`): record 8190/8191,
+   slot A 262144, slot B 524288, drop zone 786432. The chainstub discovers the
+   same GPT partition through whole-disk UEFI handles. Nothing in the boot ESP
+   is involved, and M22b adds no new inner-layout LBAs.
 
 The missing pieces are exactly three:
 

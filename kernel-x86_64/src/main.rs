@@ -95,6 +95,7 @@ pub mod gfx2d;
 pub mod pci;
 pub mod hub;
 pub mod rebuild;
+pub mod rebuild_fetch;
 pub mod virtio;
 pub mod rng;
 pub mod rtc;
@@ -352,10 +353,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if ahci::init() {
         if ahci::register_with_kernel_core() {
             println!("[ahci] registered with driver registry as 'sata0'");
-            // M27 DEMO 80 (Layer B): if a sysroot blob is staged on the SATA
-            // disk (LBA 0 magic SEMSYSR1), cache its file table so semos-rustc
-            // can stream core/compiler_builtins metadata via SYS_SYSROOT_READ.
-            kernel_core::sysroot_blob::probe();
         }
     }
     println!();
@@ -518,6 +515,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     } else {
         println!("[usb0] no USB Mass Storage device enumerated");
     }
+    // Probe only after all block drivers have registered. Machines without AHCI
+    // can stage the compiler sysroot in a GPT-named partition on the boot USB.
+    kernel_core::sysroot_blob::probe();
     println!();
 
     // Initialize kernel-core subsystems
@@ -669,6 +669,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static SNAKE_TEMPLATE_SOURCE: &[u8] = include_bytes!(
         "../../user-programs/snake/src/main.rs"
     );
+    #[cfg(feature = "autocompile")]
+    static CALCULATOR_TASK_SOURCE: &[u8] = include_bytes!(
+        "../../docs/agent-tasks/calculator.md"
+    );
     if let Some(fs) = kernel_core::fs::ramfs::get_fs_mut() {
         if fs.add("hello-rs.elf", kernel_core::fs::ramfs::FileType::Executable, HELLO_RS_ELF) {
             println!("    Registered hello-rs.elf ({} bytes, real Rust user crate)", HELLO_RS_ELF.len());
@@ -784,10 +788,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     kernel_core::semantic::registry::init_global_registry();
     println!("    Semantic registry: initialized");
     // SemFS journal (docs/semfs-journal-design.md): write-through
-    // durability for the object store. Lives at the 4 MiB mark on the
-    // persistence disk (LBA 8192+, virtio0 in QEMU / SemOS-media usb0 on
-    // bare metal), past the legacy whole-tree snapshot region (LBA
-    // 0..8192). MUST mount BEFORE Namespace::init() and all seed
+    // durability for the object store. Lives at the 4 MiB mark of the selected
+    // persistence region (relative LBA 8192+), inside SEMOS_STATE on GPT media
+    // or on the whole device for legacy raw media. MUST mount BEFORE
+    // Namespace::init() and all seed
     // registration: replayed directory entries must never reference
     // RAM-only seed objects (a seed journaled into a directory but never
     // journaled itself dangles after reboot — the DEMO 80 /hello.rs
@@ -824,7 +828,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
         }
     } else {
-        println!("    SemFS journal: no virtio0/usb0 — RAM-only this boot");
+        println!("    SemFS journal: no SEMOS_STATE or legacy persistence media — RAM-only this boot");
     }
 
     // Self-rebuild: identify a trial candidate (the production task or test
@@ -845,9 +849,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if kernel_core::fs::paths::Namespace::init().is_err() {
         println!("    Path namespace: FAILED to install root");
     }
-    // /tmp holds compiler output (`semos-rustc /hello.rs -o /tmp/hello.elf`)
-    // and general scratch; create it unconditionally.
+    // /tmp holds compiler output and general scratch. /apps is the default
+    // agent/user install destination on PATH; both must exist on a fresh boot.
     let _ = kernel_core::fs::paths::Namespace::mkdir("/tmp");
+    let _ = kernel_core::fs::paths::Namespace::mkdir("/apps");
     // M27 DEMO 80: the SemOS-resident semos-rustc reads its input source
     // through SYS_OPEN (path namespace), NOT the flat ramfs. Register the
     // hello.rs source as a namespace file (autocompile builds only — the
@@ -873,6 +878,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             println!("    [WARN] failed to register /templates/snake.rs (agent template)");
         } else {
             println!("    Agent template: /templates/snake.rs ({} bytes)", SNAKE_TEMPLATE_SOURCE.len());
+        }
+        let _ = Namespace::mkdir("/tasks");
+        if Namespace::create_file("/tasks/calculator.txt", SecurityTier::Public, CALCULATOR_TASK_SOURCE).is_ok() {
+            println!("    Agent task: /tasks/calculator.txt ({} bytes)", CALCULATOR_TASK_SOURCE.len());
         }
     }
     // `--features semfs-test`: DEMO 91/92 boot protocol for the SemFS
@@ -1083,6 +1092,20 @@ fn init_loader_task() {
         match crate::context::spawn_task("selfdev80-test", selfdev80_test_task) {
             Some(slot) => println!("[selfdev80-test] feeder task in slot {}", slot),
             None => println!("[selfdev80-test] could not spawn feeder task"),
+        }
+    }
+    #[cfg(feature = "agent47-test")]
+    {
+        match crate::context::spawn_task("agent47-test", agent47_test_task) {
+            Some(slot) => println!("[agent47-test] task in slot {}", slot),
+            None => println!("[agent47-test] could not spawn task"),
+        }
+    }
+    #[cfg(feature = "agent-fetch-test")]
+    {
+        match crate::context::spawn_task("agent-fetch-test", agent_fetch_test_task) {
+            Some(slot) => println!("[agent-fetch-test] feeder task in slot {}", slot),
+            None => println!("[agent-fetch-test] could not spawn feeder task"),
         }
     }
 
@@ -1331,6 +1354,40 @@ fn selfdev80_test_task() {
     }
 }
 
+#[cfg(feature = "agent47-test")]
+fn agent47_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    crate::demos::agent_demo();
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
+#[cfg(feature = "agent-fetch-test")]
+fn agent_fetch_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for &b in b"agent fetch http://10.0.2.2:8000/task.txt\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 8 * 62, 0, 0, 0);
+    for &b in b"y\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for &b in b"exit\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for &b in b"echo AGENT_FETCH_OK\n" {
+        tty::input_push(b);
+    }
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
 /// `--features greet93-test` feeder: the DEMO 93 two-boot state machine.
 ///   boot 1 (/apps/greet absent): type `greet` — sem-sh answers
 ///     "command not found", the unknown-command beat — then `selfdev 93`.
@@ -1552,6 +1609,25 @@ fn rebuild_test_task() {
     } else {
         match rebuild::current_state() {
             None | Some(rebuild::SRBL_EMPTY) => {
+                if let Some(spec) = option_env!("SEMOS_NETUPDATE_SPEC") {
+                    for &b in b"rebuild fetch " {
+                        tty::input_push(b);
+                    }
+                    for &b in spec.as_bytes() {
+                        tty::input_push(b);
+                    }
+                    tty::input_push(b'\n');
+                    let deadline = kernel_core::platform::ticks() + 600 * 62;
+                    while kernel_core::platform::ticks() < deadline {
+                        if let Some(disk) = crate::persist_disk() {
+                            if crate::rebuild_fetch::candidate_ready(disk) {
+                                break;
+                            }
+                        }
+                        let _ = dispatch(SYS_SLEEP, 62, 0, 0, 0);
+                    }
+                    println!("[netupdate-test] fetch candidate is ready");
+                }
                 #[cfg(any(feature = "m22b-test", feature = "production-health-test"))]
                 let commands = [
                     ("rebuild status\n", 5u64),
@@ -3638,23 +3714,47 @@ pub(crate) fn demo93_greet() {
 const PKG_MIRROR_LBA: u64 = 16;
 const PKG_MIRROR_MAGIC: &[u8; 8] = b"SEMREG01";
 
-/// Persistence-disk probe shared by the SemFS journal mount and the M22a
-/// rebuild record: virtio0 first (the QEMU sysroot disk), then usb0 (a
-/// USB stick dd'd from tools/make-registry-image.py — the bare-metal
-/// path; usb0 is registered at boot when a Mass Storage device
-/// enumerates). The internal sata0/nvme0 disks stay out on purpose: they
-/// are GPT-partitioned host disks and raw fixed-LBA writes would clobber
-/// the partition table. A candidate must report 512-byte sectors: the
-/// journal/SRBL layouts are fixed-LBA 512-byte records.
+static mut SEMOS_STATE_PARTITION: Option<kernel_core::drivers::partition::PartitionBlock> = None;
+
+/// Prefer a bounded GPT SEMOS_STATE partition on an internal disk or USB.
+/// Legacy raw virtio/USB media remains supported for existing QEMU images and
+/// recovery sticks. Every consumer sees partition-relative LBAs; the wrapper
+/// rejects reads and writes beyond the partition boundary.
 pub(crate) fn persist_disk() -> Option<&'static dyn kernel_core::drivers::BlockDevice> {
+    unsafe {
+        if let Some(partition) = &SEMOS_STATE_PARTITION {
+            return Some(partition);
+        }
+    }
+    for name in ["sata0", "nvme0", "usb0", "virtio0"] {
+        let Some(dev) = kernel_core::drivers::registry::get_block(name) else {
+            continue;
+        };
+        let Some((first, blocks)) = kernel_core::drivers::partition::find_named_partition(
+            dev,
+            kernel_core::drivers::partition::SEMOS_STATE_PART_NAME,
+        ) else {
+            continue;
+        };
+        let partition = kernel_core::drivers::partition::PartitionBlock::new(dev, first, blocks)?;
+        crate::println!(
+            "    SemOS state: {} partition at LBA {} ({} sectors)",
+            name,
+            first,
+            blocks
+        );
+        unsafe {
+            SEMOS_STATE_PARTITION = Some(partition);
+            return SEMOS_STATE_PARTITION.as_ref().map(|p| p as &dyn kernel_core::drivers::BlockDevice);
+        }
+    }
     for name in ["virtio0", "usb0"] {
         let Some(dev) = kernel_core::drivers::registry::get_block(name) else {
             continue;
         };
-        if dev.block_size() != 512 {
-            continue;
+        if dev.block_size() == 512 {
+            return Some(dev);
         }
-        return Some(dev);
     }
     None
 }
@@ -3705,23 +3805,12 @@ struct PkgEntry {
     intent: alloc::vec::Vec<u8>,
 }
 
-/// Read the mirror blob from LBA 16 of the first device that has it.
-/// Probe order: virtio0 (the QEMU sysroot disk, pkg-test flow), then usb0
-/// (a USB stick dd'd from tools/make-registry-image.py — the metal path;
-/// bare metal has no virtio, and the internal sata0/nvme0 disks are
-/// GPT-partitioned host disks where a raw LBA-16 write would clobber the
-/// partition table). None if absent/wiped/corrupt everywhere.
+/// Read the mirror blob at partition-relative LBA 16 of the selected
+/// persistence device. GPT state partitions and legacy raw media share the
+/// same inner layout.
 #[cfg(feature = "autocompile")]
 fn pkg_read_mirror() -> Option<alloc::vec::Vec<u8>> {
-    for name in ["virtio0", "usb0"] {
-        let Some(dev) = kernel_core::drivers::registry::get_block(name) else {
-            continue;
-        };
-        if let Some(bytes) = pkg_read_mirror_from(dev) {
-            return Some(bytes);
-        }
-    }
-    None
+    pkg_read_mirror_from(persist_disk()?)
 }
 
 #[cfg(feature = "autocompile")]

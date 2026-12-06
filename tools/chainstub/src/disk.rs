@@ -22,6 +22,8 @@ pub struct Media<'a> {
     block: ScopedProtocol<'a, BlockIO>,
     media_id: u32,
     block_size: usize,
+    base_lba: u64,
+    region_blocks: u64,
 }
 
 pub fn scan<'a>(
@@ -49,23 +51,30 @@ pub fn scan<'a>(
             )
         };
         let Ok(block) = opened else { continue };
-        let (media_id, block_size) = {
+        let (media_id, block_size, region_blocks) = {
             let media = block.media();
-            (media.media_id(), media.block_size() as usize)
+            (
+                media.media_id(),
+                media.block_size() as usize,
+                media.last_block().saturating_add(1),
+            )
         };
         if !block.media().is_media_present()
+            || block.media().is_logical_partition()
             || block_size < SECTOR
             || !block_size.is_power_of_two()
             || block_size > scratch.len()
         {
             continue;
         }
-        let media = Media {
+        let mut media = Media {
             block,
             media_id,
             block_size,
+            base_lba: 0,
+            region_blocks,
         };
-        if let Some(record) = media.load_record(scratch) {
+        if let Some(record) = media.load_record_from_state(scratch) {
             if found.is_some() {
                 return ScanResult::Ambiguous;
             }
@@ -79,6 +88,82 @@ pub fn scan<'a>(
 }
 
 impl<'a> Media<'a> {
+    fn load_record_from_state(&mut self, scratch: &mut [u8]) -> Option<SlotRecord> {
+        let whole_blocks = self.region_blocks;
+        if let Some((first, blocks)) = self.find_state_partition(scratch) {
+            self.base_lba = first;
+            self.region_blocks = blocks;
+            if let Some(record) = self.load_record(scratch) {
+                return Some(record);
+            }
+        }
+        self.base_lba = 0;
+        self.region_blocks = whole_blocks;
+        self.load_record(scratch)
+    }
+
+    fn find_state_partition(&self, scratch: &mut [u8]) -> Option<(u64, u64)> {
+        let mut header = [0u8; SECTOR];
+        self.read_small(SECTOR as u64, &mut header, scratch).ok()?;
+        if &header[..8] != b"EFI PART" {
+            return None;
+        }
+        let entries_lba = u64::from_le_bytes(header[72..80].try_into().ok()?);
+        let num_entries = u32::from_le_bytes(header[80..84].try_into().ok()?) as usize;
+        let entry_size = u32::from_le_bytes(header[84..88].try_into().ok()?) as usize;
+        if entries_lba < 2
+            || entries_lba >= self.region_blocks
+            || num_entries == 0
+            || entry_size < 128
+            || entry_size > SECTOR
+            || entry_size % 128 != 0
+        {
+            return None;
+        }
+        let per_sector = SECTOR / entry_size;
+        let mut scanned = 0usize;
+        let mut lba = entries_lba;
+        let mut sector = [0u8; SECTOR];
+        while scanned < num_entries {
+            self.read_small(lba * SECTOR as u64, &mut sector, scratch).ok()?;
+            for index in 0..per_sector {
+                if scanned >= num_entries {
+                    break;
+                }
+                scanned += 1;
+                let start = index * entry_size;
+                let entry = &sector[start..start + entry_size];
+                if entry[..16].iter().all(|&byte| byte == 0)
+                    || !state_name_matches(&entry[56..128])
+                {
+                    continue;
+                }
+                let first = u64::from_le_bytes(entry[32..40].try_into().ok()?);
+                let last = u64::from_le_bytes(entry[40..48].try_into().ok()?);
+                if first < 2 || last < first || last >= self.region_blocks {
+                    return None;
+                }
+                return Some((first, last - first + 1));
+            }
+            lba = lba.checked_add(1)?;
+            if lba >= self.region_blocks {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn absolute_offset(&self, relative: u64, len: u64) -> Result<u64, ()> {
+        let region_bytes = self.region_blocks.checked_mul(SECTOR as u64).ok_or(())?;
+        if relative > region_bytes || len > region_bytes - relative {
+            return Err(());
+        }
+        self.base_lba
+            .checked_mul(SECTOR as u64)
+            .and_then(|base| base.checked_add(relative))
+            .ok_or(())
+    }
+
     fn load_record(&self, scratch: &mut [u8]) -> Option<SlotRecord> {
         pick_record(
             self.read_record_copy(SLOT_RECORD_LBA_A, scratch),
@@ -99,9 +184,10 @@ impl<'a> Media<'a> {
         out: &mut [u8],
         scratch: &mut [u8],
     ) -> Result<(), ()> {
+        let offset = self.absolute_offset(offset, out.len() as u64)?;
         let bs = self.block_size as u64;
         let start = offset / bs * bs;
-        let end = align_up(offset + out.len() as u64, bs);
+        let end = align_up(offset.checked_add(out.len() as u64).ok_or(())?, bs);
         let span = usize::try_from(end - start).map_err(|_| ())?;
         if span > scratch.len() {
             return Err(());
@@ -119,7 +205,10 @@ impl<'a> Media<'a> {
         next.generation = next.generation.wrapping_add(1);
         let sector = next.encode();
         for lba in [SLOT_RECORD_LBA_A, SLOT_RECORD_LBA_B] {
-            let offset = lba * SECTOR as u64;
+            let offset = match self.absolute_offset(lba * SECTOR as u64, SECTOR as u64) {
+                Ok(offset) => offset,
+                Err(()) => return false,
+            };
             let bs = self.block_size as u64;
             let media_lba = offset / bs;
             let within = (offset % bs) as usize;
@@ -146,7 +235,7 @@ impl<'a> Media<'a> {
         if !image.is_valid() || scratch.len() < self.block_size {
             return None;
         }
-        let offset = slot_base(slot) * SECTOR as u64;
+        let offset = self.absolute_offset(slot_base(slot) * SECTOR as u64, image.len).ok()?;
         if offset % self.block_size as u64 != 0 {
             return None;
         }
@@ -183,7 +272,7 @@ impl<'a> Media<'a> {
         if !image.is_valid() {
             return None;
         }
-        let offset = slot_base(slot) * SECTOR as u64;
+        let offset = self.absolute_offset(slot_base(slot) * SECTOR as u64, image.len).ok()?;
         let bs = self.block_size as u64;
         if offset % bs != 0 {
             return None;
@@ -212,6 +301,28 @@ impl RegionRead for Regions<'_, '_, '_> {
         self.media
             .hash_region(slot, image, self.scratch)
             .is_some_and(|hash| hash == image.sha256)
+    }
+}
+
+fn state_name_matches(raw: &[u8]) -> bool {
+    const TARGET: &str = "SEMOS_STATE";
+    let mut expected = TARGET.bytes();
+    let mut encoded = raw.chunks_exact(2);
+    loop {
+        match (encoded.next(), expected.next()) {
+            (Some(pair), Some(byte)) => {
+                if u16::from_le_bytes([pair[0], pair[1]]) != byte as u16 {
+                    return false;
+                }
+            }
+            (Some(pair), None) => {
+                if pair != [0, 0] {
+                    return false;
+                }
+            }
+            (None, Some(_)) => return false,
+            (None, None) => return true,
+        }
     }
 }
 

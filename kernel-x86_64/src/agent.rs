@@ -59,14 +59,19 @@ impl Message {
     /// message history before the matching tool_result (Anthropic requirement).
     /// `input_json` is the raw input object, inserted verbatim.
     pub fn assistant_tool_use(tu: &ToolUse) -> Self {
-        Self {
-            role: "assistant",
-            content_json: format!(
+        let content_json = if tu.assistant_content_json.is_empty() {
+            format!(
                 "[{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{}}}]",
                 json_escape(&tu.id),
                 json_escape(&tu.name),
                 tu.input_json
-            ),
+            )
+        } else {
+            tu.assistant_content_json.clone()
+        };
+        Self {
+            role: "assistant",
+            content_json,
         }
     }
 }
@@ -160,12 +165,12 @@ pub fn endpoint_path() -> String {
 
 /// Model identifier for outbound requests. Compile-time only (mirrors
 /// `api_key()`). Reads `KIMI_MODEL` first, then `ANTHROPIC_MODEL`; defaults to
-/// `kimi-k2.7` (matches Orchestre's `kimi_worker.py`).
+/// K3.1 Pro Highspeed on the Kimi Coding endpoint.
 pub fn model_name() -> &'static str {
     first_nonempty(
         option_env!("KIMI_MODEL"),
         option_env!("ANTHROPIC_MODEL"),
-        "kimi-k2.7",
+        "k3.1-pro-highspeed",
     )
 }
 
@@ -200,6 +205,7 @@ pub struct ToolUse {
     pub id: String,
     pub name: String,
     pub input_json: String, // the raw `input` object, e.g. {"path":"/x"}
+    pub assistant_content_json: String,
 }
 
 /// Escape a string for embedding in a JSON string literal (the subset we
@@ -245,12 +251,13 @@ pub fn build_request(model: &str, max_tokens: u32, system: &str, messages: &[Mes
     body.push_str(&json_escape(model));
     body.push_str("\",\"max_tokens\":");
     body.push_str(&format!("{}", max_tokens));
-    // Disable extended thinking: reasoning models (e.g. kimi-k2.7) otherwise
-    // return a huge `"type":"thinking"` block (with a multi-KB signature) that
-    // overflows the fixed response buffer and can burn the whole token budget
-    // before any `"type":"text"` block is emitted — surfacing as "no answer".
-    // Valid for the Anthropic fallback endpoint too.
-    body.push_str(",\"thinking\":{\"type\":\"disabled\"}");
+    // K3.1 requires thinking; use low effort to bound latency and response size.
+    // Older models keep thinking disabled to avoid large reasoning blocks.
+    if model.starts_with("k3.1-pro") {
+        body.push_str(",\"reasoning_effort\":\"low\"");
+    } else {
+        body.push_str(",\"thinking\":{\"type\":\"disabled\"}");
+    }
     if !system.is_empty() {
         body.push_str(",\"system\":\"");
         body.push_str(&json_escape(system));
@@ -281,9 +288,12 @@ pub fn build_query(model: &str, max_tokens: u32, system: &str, messages: &[Messa
     body.push_str(&json_escape(model));
     body.push_str("\",\"max_tokens\":");
     body.push_str(&format!("{}", max_tokens));
-    // See build_request: disable extended thinking so reasoning models return a
-    // compact `"type":"text"` answer that fits the response buffer.
-    body.push_str(",\"thinking\":{\"type\":\"disabled\"}");
+    // Match build_request's model-specific thinking configuration.
+    if model.starts_with("k3.1-pro") {
+        body.push_str(",\"reasoning_effort\":\"low\"");
+    } else {
+        body.push_str(",\"thinking\":{\"type\":\"disabled\"}");
+    }
     if !system.is_empty() {
         body.push_str(",\"system\":\"");
         body.push_str(&json_escape(system));
@@ -464,11 +474,66 @@ fn scan_object_field(s: &[u8], key: &str, from: usize) -> Option<(String, usize)
     None
 }
 
+/// Find `"key":[ ... ]` and return the raw array text (including brackets).
+fn scan_array_field(s: &[u8], key: &str, from: usize) -> Option<(String, usize)> {
+    let pat = format!("\"{}\"", key);
+    let pat = pat.as_bytes();
+    let mut i = from;
+    while i + pat.len() < s.len() {
+        if &s[i..i + pat.len()] == pat {
+            let mut j = i + pat.len();
+            while j < s.len() && (s[j] == b' ' || s[j] == b':') {
+                j += 1;
+            }
+            if j >= s.len() || s[j] != b'[' {
+                i += pat.len();
+                continue;
+            }
+            let start = j;
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut esc = false;
+            while j < s.len() {
+                let c = s[j];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if c == b'\\' {
+                        esc = true;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match c {
+                        b'"' => in_str = true,
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let array = core::str::from_utf8(&s[start..=j]).ok()?.into();
+                                return Some((array, j + 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Parse an Anthropic Messages-API response body. Extracts the first text
 /// block and the first tool_use block (either may be absent).
 pub fn parse_response(body: &str) -> AgentResponse {
     let s = body.as_bytes();
     let mut resp = AgentResponse::default();
+    let content_json = scan_array_field(s, "content", 0)
+        .map(|(v, _)| v)
+        .unwrap_or_default();
 
     // tool_use: locate the block, then read its name/id/input after that point.
     if let Some(tu_at) = find(s, b"\"type\":\"tool_use\"") {
@@ -476,10 +541,16 @@ pub fn parse_response(body: &str) -> AgentResponse {
         let name = scan_string_field(s, "name", tu_at).map(|(v, _)| v);
         let input = scan_object_field(s, "input", tu_at).map(|(v, _)| v);
         if let (Some(id), Some(name)) = (id, name) {
+            let assistant_content_json = if content_json.matches("\"type\":\"tool_use\"").count() == 1 {
+                content_json.clone()
+            } else {
+                String::new()
+            };
             resp.tool_use = Some(ToolUse {
                 id,
                 name,
                 input_json: input.unwrap_or_else(|| String::from("{}")),
+                assistant_content_json,
             });
         }
     }
@@ -640,6 +711,11 @@ fn send_over_tls_once(
                 Ok(0) => break,
                 Ok(n) => sent += n,
                 Err(_) => {
+                    crate::println!(
+                        "    [tls] send error after {} B: {:?}",
+                        sent,
+                        kernel_core::tls::transport_tls::TlsTransport::last_io_error()
+                    );
                     t.close();
                     return Err("send failed");
                 }
@@ -879,7 +955,7 @@ pub fn ask(prompt: &str, out: &mut [u8]) -> usize {
     let model = model_name();
     let sys = "You are a terse assistant embedded in the Semantic OS shell. Answer in one or two plain sentences, no preamble.";
     let msgs = [Message::text("user", prompt)];
-    let req = build_query(model, 512, sys, &msgs);
+    let req = build_query(model, 2048, sys, &msgs);
     let http = build_http_request(&req, key, true);
 
     let mut session = match Session::open() {
@@ -943,9 +1019,12 @@ and treat tool errors as facts: change the command or path instead of repeating 
 the same failed call. To add a program, write no_std/no_main Rust source such as \
 /apps/foo.rs, compile with source=/apps/foo.rs and out=/apps/foo, then verify with \
 `bash foo`. If out ends in .elf, run that exact path instead; foo and foo.elf are \
-different files. Create the requested implementation yourself. Do not read example \
-programs or search for a finished version unless the user asks for references. \
-semos-rustc is MINIMAL: integer \
+different files. Export `#[no_mangle] pub extern \"C\" fn _start() -> !`; it must \
+not return. The available C ABI is `sys_write(fd: u64, buf: *const u8, len: u64) \
+-> i64` and `sys_exit(code: u64) -> !`; call sys_exit(0) after successful tests \
+and sys_exit(1) on failure. Create the requested implementation yourself. Do not \
+read example programs or search for a finished version unless the user asks for \
+references. semos-rustc is MINIMAL: integer \
 math only, and no '/' or '%' operators (use power-of-two shifts and masks instead); \
 no indexing that could panic (fixed arrays with mask-wrapped indices, no slice[i] \
 on runtime i); no inline asm; no closures; no String/Vec/heap — 'static mut' state \
@@ -1116,7 +1195,7 @@ fn run_agent_with_history(
         }
         turn += 1;
         rep.on_status("thinking");
-        let req = build_request(model, 1024, AGENT_SYSTEM, &msgs);
+        let req = build_request(model, 4096, AGENT_SYSTEM, &msgs);
         let http = build_http_request(&req, key, false);
 
         let n = match send_over_tls(http.as_bytes(), &mut resp[..]) {
@@ -1204,7 +1283,7 @@ fn run_agent_with_history(
 /// While this runs, the shell is blocked in the syscall and the interactive
 /// wait loop must not pump the HID ring (it would race our `read_line` pump),
 /// so we hold `FULLSCREEN_APP_ACTIVE` for the duration and clear the screen on exit.
-pub fn run_interactive(_flags: u64) -> u64 {
+pub fn run_interactive(_flags: u64, initial_prompt: Option<&str>) -> u64 {
     use crate::tui::Tui;
     use core::sync::atomic::Ordering;
 
@@ -1222,7 +1301,7 @@ pub fn run_interactive(_flags: u64) -> u64 {
     };
     tui.push_assistant("Agent terminal — describe a task, Enter to send. I can read/write files and run shell commands to do it. 'exit' returns to the shell.");
 
-    let have_key = !api_key().is_empty();
+    let have_key = !api_key().is_empty() && !cfg!(feature = "agent-fetch-test");
     if !have_key {
         tui.push_error("(no ANTHROPIC_KEY in this build — you can type, but acting needs a key)");
     }
@@ -1237,6 +1316,7 @@ pub fn run_interactive(_flags: u64) -> u64 {
     crate::keyboard::SKIP_DEMOS.store(false, Ordering::Relaxed);
 
     let mut history: Vec<Message> = Vec::new();
+    let mut pending_prompt = initial_prompt;
     loop {
         tui.set_status("ready");
         crate::println!(
@@ -1245,17 +1325,18 @@ pub fn run_interactive(_flags: u64) -> u64 {
         );
         checkpoint();
         let mut qbuf = [0u8; 512];
-        let n = match tui.read_line(&mut qbuf) {
-            crate::tui::ReadLineResult::Line(n) => n,
-            crate::tui::ReadLineResult::Abort => break,
+        let q = if let Some(prompt) = pending_prompt.take() {
+            prompt.trim()
+        } else {
+            let n = match tui.read_line(&mut qbuf) {
+                crate::tui::ReadLineResult::Line(n) => n,
+                crate::tui::ReadLineResult::Abort => break,
+            };
+            crate::println!("    [agent] prompt input returned");
+            checkpoint();
+            core::str::from_utf8(&qbuf[..n]).unwrap_or("").trim()
         };
-        crate::println!("    [agent] prompt input returned");
-        checkpoint();
-        let q = core::str::from_utf8(&qbuf[..n]).unwrap_or("").trim();
         if q.is_empty() {
-            // Empty line (user just hit Enter): show the prompt again but don't
-            // busy-spin a request. read_line already blocks on input, so looping
-            // here is cheap only because we immediately block again — keep it.
             continue;
         }
         if q.eq_ignore_ascii_case("exit") || q.eq_ignore_ascii_case("quit") {
@@ -1283,6 +1364,7 @@ pub fn run_interactive(_flags: u64) -> u64 {
     crate::keyboard::SKIP_DEMOS.store(false, Ordering::Relaxed);
     // Tear down the overlay so the shell prompt resumes on a clean screen.
     crate::framebuffer::clear();
+    drop(tui);
     0
 }
 
@@ -1377,12 +1459,11 @@ pub fn run_tool(name: &str, input_json: &str) -> String {
     }
 }
 
-/// The agent's `compile` tool: run the on-device Rust compiler on `source` and
-/// return its output. Implemented by spawning `/bin/semos-rustc <src> -o <out>`
-/// through the same tier-0 `bash` sandbox as the `bash` tool, so the compiler
-/// inherits the agent's Public clearance — it can't read a higher-tier source or
-/// write a higher-tier output. `out` defaults to `source` with a trailing `.rs`
-/// swapped for `.elf` (or `.elf` appended).
+/// The agent's `compile` tool: compile in `/tmp`, then copy the resulting bytes
+/// to `out` through the direct file tool. The ring-3 compiler cannot mutate the
+/// protected `/apps` and `/bin` install locations, including rustc's `rmeta`
+/// subdirectory, so pointing it directly at the requested output cannot work.
+/// `out` defaults to `source` with a trailing `.rs` swapped for `.elf`.
 fn compile_source(source: &str, out: Option<&str>) -> String {
     if !agent_may_access(source) {
         return String::from("error: denied: source exceeds agent tier (Public)");
@@ -1402,7 +1483,25 @@ fn compile_source(source: &str, out: Option<&str>) -> String {
     if !agent_may_access(out) {
         return String::from("error: denied: output exceeds agent tier (Public)");
     }
-    run_bash_with_timeout(&format!("/bin/semos-rustc {} -o {}", source, out), 12000)
+
+    const STAGED: &str = "/tmp/.agent-compile-output";
+    dispatch(SYS_UNLINK, STAGED.as_ptr() as u64, STAGED.len() as u64, 0, 0);
+    let result = run_bash_with_timeout(
+        &format!("/bin/semos-rustc {} -o {} -C overflow-checks=off", source, STAGED),
+        12000,
+    );
+    let succeeded = result == "command succeeded (exit status 0; no output)"
+        || result.ends_with("[command exited with status 0]");
+    if !succeeded {
+        return result;
+    }
+
+    match read_file_bytes(STAGED).and_then(|bytes| {
+        write_file(out, &bytes, false).map(|()| bytes.len())
+    }) {
+        Ok(size) => format!("{}\ncompiled {} bytes to {}", result, size, out),
+        Err(e) => format!("{}\nerror: could not install compiled output at {}: {}", result, out, e),
+    }
 }
 
 /// Pull a string field out of a small JSON object (the tool input).
@@ -1661,6 +1760,10 @@ fn agent_may_access(path: &str) -> bool {
 /// tier (Public) — reading a higher-tier object is denied here, before the
 /// kernel's own (kernel-task) clearance would allow it.
 fn read_file(path: &str) -> Result<String, &'static str> {
+    read_file_bytes(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_file_bytes(path: &str) -> Result<Vec<u8>, &'static str> {
     if !agent_may_access(path) {
         return Err("denied: path exceeds agent tier (Public)");
     }
@@ -1668,15 +1771,18 @@ fn read_file(path: &str) -> Result<String, &'static str> {
     if fd == u64::MAX {
         return Err("open failed");
     }
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
         let n = dispatch(SYS_FREAD, fd, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
-        if n == u64::MAX || n == 0 {
+        if n == u64::MAX {
+            dispatch(SYS_CLOSE, fd, 0, 0, 0);
+            return Err("read failed");
+        }
+        if n == 0 {
             break;
         }
-        let n = (n as usize).min(buf.len());
-        out.push_str(&String::from_utf8_lossy(&buf[..n]));
+        out.extend_from_slice(&buf[..(n as usize).min(buf.len())]);
     }
     dispatch(SYS_CLOSE, fd, 0, 0, 0);
     Ok(out)

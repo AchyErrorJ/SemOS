@@ -148,12 +148,13 @@ impl CryptoProvider for KernelCryptoProvider {
 // Static TLS record buffers
 // ============================================================================
 //
-// embedded-tls needs read + write record buffers sized to the maximum
-// TLS record (16 KiB + 5 header + 256 cipher overhead ≈ 16.5 KiB).
-// Round up to 17 KiB. These are the largest static buffers in
-// kernel-core — be conservative if cutting memory pressure.
+// embedded-tls reserves TLS_RECORD_OVERHEAD (128) bytes in each buffer,
+// so a 17 KiB buffer let write() put 17280 plaintext bytes in one record.
+// That exceeds the TLS 16 KiB plaintext limit and the peer closes on the
+// first oversized write. Cap the payload at exactly 16384 bytes; larger
+// HTTP requests then split into a full record plus a second record.
 
-const TLS_RECORD_BUF_SIZE: usize = 17 * 1024;
+const TLS_RECORD_BUF_SIZE: usize = 16 * 1024 + 128;
 
 static mut TLS_RX_BUF: [u8; TLS_RECORD_BUF_SIZE] = [0; TLS_RECORD_BUF_SIZE];
 static mut TLS_TX_BUF: [u8; TLS_RECORD_BUF_SIZE] = [0; TLS_RECORD_BUF_SIZE];

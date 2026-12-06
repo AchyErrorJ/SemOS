@@ -372,8 +372,24 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
         SYS_ASK => handle_ask(arg0, arg1, arg2, arg3),
 
         // Interactive agent terminal (the `agent` builtin) — blocks in the
-        // caller's context running the framebuffer TUI chat loop.
-        SYS_AGENT => crate::platform::get().run_agent_tui(arg0),
+        // caller's context running the framebuffer TUI chat loop. A fetched
+        // initial prompt is console-only and is approved by the shell first.
+        SYS_AGENT => {
+            const AGENT_FLAG_INITIAL_PROMPT: u64 = 1;
+            let initial_prompt = if arg0 & AGENT_FLAG_INITIAL_PROMPT != 0 {
+                if !is_vouch_authority() {
+                    crate::platform::log("[agent] DENIED: fetched prompt requires the interactive console\n");
+                    return u64::MAX;
+                }
+                match unsafe { read_caller_str(arg1, arg2) } {
+                    Some(s) => Some(s),
+                    None => return u64::MAX,
+                }
+            } else {
+                None
+            };
+            crate::platform::get().run_agent_tui(arg0, initial_prompt)
+        },
 
         // Modal text editor (the `edit` builtin) — blocks in the caller's
         // context running the framebuffer editor over the named file.
@@ -458,7 +474,15 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
                 crate::platform::log("[rebuild] DENIED: caller is not the interactive console\n");
                 return u64::MAX;
             }
-            crate::platform::get().run_rebuild(arg0)
+            let spec = if arg2 > 0 {
+                match unsafe { read_caller_str(arg1, arg2) } {
+                    Some(s) => Some(s),
+                    None => return u64::MAX,
+                }
+            } else {
+                None
+            };
+            crate::platform::get().run_rebuild(arg0, spec)
         }
 
         // Smart-home hub (the `hub` builtin). `intents` (op 3) is read-only;
@@ -2613,10 +2637,9 @@ fn handle_spawn(path_ptr: u64, path_len: u64, max_tier: u64, spawn_args_ptr: u64
         if let Some(file) = fs.find(stripped) {
             return spawn_elf_bytes(file.data(), name, spawn_tier, spawn_args_ptr);
         }
-        crate::platform::log("[syscall] spawn: /bin/ path not found in ramfs: ");
-        crate::platform::log(stripped);
-        crate::platform::log("\n");
-        return u64::MAX;
+        // Not a built-in RAM program. Let the namespace lookup fail normally so
+        // sem-sh can continue its PATH search and try /apps/<name>.
+        return spawn_namespace_elf(path, spawn_tier, spawn_args_ptr);
     }
 
     if path.starts_with('/') {

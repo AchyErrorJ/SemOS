@@ -2,8 +2,8 @@
 //!
 //! v1 supports one in-flight TCP connection at a time — that matches
 //! the LLM-API use case (the kernel makes a single HTTPS call per chat
-//! turn). Per the brief, rx buffer is 16 KiB (max TLS record) and tx
-//! buffer is 8 KiB (well over our HTTP request size).
+//! turn). The 256 KiB receive window also supports large HTTP downloads;
+//! the tx buffer is 8 KiB (well over our HTTP request size).
 //!
 //! # Usage
 //!
@@ -37,8 +37,8 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 // Static per-socket storage
 // ============================================================================
 
-/// TCP receive buffer. Sized for a full TLS record (16 KiB) plus headroom.
-const TCP_RX_SIZE: usize = 16 * 1024;
+/// TCP receive buffer. 256 KiB gives bulk transfers room beyond one TLS record.
+const TCP_RX_SIZE: usize = 256 * 1024;
 
 /// TCP transmit buffer. The Phase 8 HTTP request is ≤ 4 KiB; doubled
 /// for headroom against handshake message bursts.

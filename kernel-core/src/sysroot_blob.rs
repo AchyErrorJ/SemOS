@@ -1,12 +1,12 @@
-//! M27 DEMO 80 — read-only sysroot blob served from a SATA/AHCI disk (Layer B).
+//! M27 DEMO 80 — read-only sysroot blob served from a block device (Layer B).
 //!
 //! The host packer (`tools/pack-sysroot-blob.py`) writes a sector-aligned blob to
 //! a raw disk image: a header sector (magic `SEMSYSR1`, a file count, then
-//! `(name, lba, len)` records) followed by each file's bytes at its LBA. This
-//! module reads LBA 0 of the first block device at boot; if the magic matches it
-//! caches the file table. `SYS_SYSROOT_INFO` / `SYS_SYSROOT_READ` then let
-//! `semos-rustc` stream a file's bytes (e.g. the host-built `libcore-*.rmeta`,
-//! ~57 MB) from disk without holding it in kernel RAM — see the c3-selftest.
+//! `(name, lba, len)` records) followed by each file's bytes at its LBA. At boot
+//! this module reads the blob from a named GPT partition, or from LBA 0 of an
+//! unpartitioned disk, and caches the file table. `SYS_SYSROOT_INFO` and
+//! `SYS_SYSROOT_READ` then let `semos-rustc` stream files such as the host-built
+//! `libcore-*.rmeta` without holding them in kernel RAM — see the c3-selftest.
 //!
 //! Format (little-endian, 512-byte sectors):
 //! ```text
@@ -131,8 +131,8 @@ fn block_dev() -> Option<&'static dyn crate::drivers::traits::BlockDevice> {
     registry::get_block("sata0").or_else(registry::get_first_block)
 }
 
-/// Probe the first block device for a sysroot blob (call once at boot, after the
-/// block driver is registered). No-op if no device, no blob, or a bad header.
+/// Probe the preferred block device for a sysroot blob. Call once at boot after
+/// all block drivers have registered. No-op if there is no device or valid blob.
 pub fn probe() {
     let dev = match block_dev() {
         Some(d) => d,
@@ -157,15 +157,14 @@ pub fn probe() {
     }
     let mut hdr = [0u8; SECTOR];
     if dev.read_blocks(base, &mut hdr).is_err() {
-        crate::platform::log("[sysroot] header sector read FAILED on the SATA disk\n");
+        crate::platform::log("[sysroot] header sector read FAILED on the block device\n");
         return;
     }
     if &hdr[0..8] != MAGIC {
-        // The disk the AHCI driver reads (first ATA port) has no sysroot blob at
-        // LBA 0. Dump the first bytes so we can tell what it is: all-00 = empty/
-        // wrong disk; an MBR/GPT (often ends 55 AA, "EFI PART" at LBA 1) = a
-        // partitioned/OS disk and the blob (if any) is on a DIFFERENT SATA port.
-        crate::platform::log("[sysroot] no SEMSYSR1 magic at LBA 0; first 16 bytes:");
+        // Dump the first bytes to distinguish an empty disk from the wrong disk
+        // or a corrupt blob. GPT-partitioned disks reach this point only when a
+        // SEMOS_SYSROOT partition was found, so `base` is the blob's sector 0.
+        crate::platform::log("[sysroot] no SEMSYSR1 magic at blob base; first 16 bytes:");
         for b in hdr.iter().take(16) {
             crate::platform::log(" ");
             crate::platform::log_hex_byte(*b);

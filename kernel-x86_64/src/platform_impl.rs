@@ -308,12 +308,12 @@ impl Platform for X86Platform {
         crate::agent::ask(p, out)
     }
 
-    fn run_agent_tui(&self, flags: u64) -> u64 {
+    fn run_agent_tui(&self, flags: u64, initial_prompt: Option<&str>) -> u64 {
         // The TUI's read_line + the network ask both need the timer advancing
         // (keyboard pump cadence, TLS idle timeout); enable interrupts for the
         // session. iretq restores the Ring-3 caller's flags on return.
         x86_64::instructions::interrupts::enable();
-        crate::agent::run_interactive(flags)
+        crate::agent::run_interactive(flags, initial_prompt)
     }
 
     fn run_editor(&self, path_ptr: u64, path_len: u64) -> u64 {
@@ -354,9 +354,9 @@ impl Platform for X86Platform {
         crate::run_semos_pkg(op, name)
     }
 
-    fn run_rebuild(&self, op: u64) -> u64 {
+    fn run_rebuild(&self, op: u64, spec: Option<&str>) -> u64 {
         // One self-rebuild slot op in the caller's context.
-        crate::rebuild::run_rebuild(op)
+        crate::rebuild::run_rebuild(op, spec)
     }
 
     fn run_hub(&self, op: u64) -> u64 {

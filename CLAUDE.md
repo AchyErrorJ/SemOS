@@ -21,9 +21,9 @@ SemOS is a from-scratch, agent-native, sovereign OS in Rust: `kernel-core` (plat
 
 - **Never commit secrets.** `.kimi-key` and `.anthropic-key` stay gitignored. Before every commit: `git diff --cached | grep -icE "sk-kimi-[a-z0-9]{6}"` must print 0.
 - **Commit/push only when the user asks.** Report and wait.
-- The LLM endpoint is compile-time config via `option_env!` in `kernel-x86_64/src/agent.rs` (KIMI_API_KEY/KIMI_BASE_URL/KIMI_MODEL, defaults to Kimi `api.kimi.com/coding`, model `kimi-k2.7`). Changing the key requires a rebuild — `build.rs` has `rerun-if-env-changed`, and `build-and-flash.sh` auto-sources `.kimi-key`.
+- The LLM endpoint is compile-time config via `option_env!` in `kernel-x86_64/src/agent.rs` (KIMI_API_KEY/KIMI_BASE_URL/KIMI_MODEL, defaults to Kimi `api.kimi.com/coding`, model `k3.1-pro-highspeed`). Changing the key requires a rebuild — `build.rs` has `rerun-if-env-changed`, and `build-and-flash.sh` auto-sources `.kimi-key`.
 - Empty-but-set env vars must be treated as absent (see `first_nonempty` in agent.rs) — the user's shell exports empty ANTHROPIC_* vars.
-- The Kimi model is a reasoning model: requests must send `"thinking":{"type":"disabled"}` or the response is a huge thinking block that overflows the 8 KB response buffer and yields no text.
+- K3.1 Pro requires thinking; requests use `"reasoning_effort":"low"` and preserve thinking blocks/signatures in tool-turn history. Older models keep thinking disabled to avoid large reasoning blocks.
 
 ## State of the work (as of 2026-08-03, commit 7edd109)
 

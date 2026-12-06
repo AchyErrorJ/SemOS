@@ -55,8 +55,7 @@ impl Device for NetDeviceAdapter {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = self.dev.mtu();
-        // Single in-flight TX matches our polled NetDevice contract.
-        caps.max_burst_size = Some(1);
+        caps.max_burst_size = Some(32);
         caps
     }
 

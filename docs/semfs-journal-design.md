@@ -242,3 +242,11 @@ be 512-byte sectors), with SCSI WRITE(10) added to the MSC driver so the
 log is write-through on the stick. usb0 only qualifies when it carries
 SemOS raw media (SEMREG01 at LBA 16): a FAT stick is user data and the
 journal path never touches it.
+
+GPT state partitions (2026-12-03): `persist_disk()` now prefers a bounded
+`SEMOS_STATE` partition on sata0/nvme0/usb0/virtio0. The journal, registry,
+SRBL records, slots, and drop zone all use the same layout relative to the
+partition's first LBA; legacy raw media remains supported. A 512 MiB partition
+is the minimum for the complete A/B layout. DEMO 91 passed across a hard-kill
+reboot on GPT USB media, with the superblock verified at partition_start+8192
+and no write at the disk's absolute LBA 8192.

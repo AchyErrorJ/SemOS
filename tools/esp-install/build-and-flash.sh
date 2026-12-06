@@ -23,7 +23,7 @@ set -euo pipefail
 #                            selfdev demos / semos install, ~88 MB bigger)
 #   KIMI_API_KEY=sk-...      optional, baked in so `ask`/`agent` reach the LLM
 #   KIMI_BASE_URL=...        optional, default https://api.kimi.com/coding
-#   KIMI_MODEL=...           optional, default kimi-k2.7
+#   KIMI_MODEL=...           optional, default k3.1-pro-highspeed
 #     (ANTHROPIC_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL still honored as
 #      fallbacks for older build invocations)
 

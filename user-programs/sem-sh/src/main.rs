@@ -259,16 +259,14 @@ fn is_builtin(name: &str) -> bool {
     )
 }
 
-/// `fetch <url>` engine: HTTP/1.1 GET over the kernel's TCP stack
-/// (`semos_std::net`). Writes the full response to stdout. HTTP only — the TLS
-/// stack is SPKI-pinned to the agent endpoint, so arbitrary HTTPS can't be
-/// validated yet. Returns an exit status.
-fn do_fetch(url: &str) -> i32 {
+/// HTTP/1.1 GET over the kernel's TCP stack. The TLS stack is pinned to the
+/// agent endpoint, so this deliberately accepts HTTP only.
+fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, i32> {
     let rest = if let Some(r) = url.strip_prefix("http://") {
         r
     } else if url.starts_with("https://") {
         println!("sem-sh: fetch: https unsupported (TLS is pinned to the agent endpoint) — use http://");
-        return 2;
+        return Err(2);
     } else {
         url
     };
@@ -282,14 +280,14 @@ fn do_fetch(url: &str) -> i32 {
     };
     if host.is_empty() {
         println!("sem-sh: fetch: empty host");
-        return 2;
+        return Err(2);
     }
 
     let ip = match semos_std::net::resolve(host) {
         Some(ip) => ip,
         None => {
             println!("sem-sh: fetch: DNS resolution failed ({})", host);
-            return 1;
+            return Err(1);
         }
     };
     let connect_started = unsafe { syscall0(SYS_TIME) };
@@ -305,7 +303,7 @@ fn do_fetch(url: &str) -> i32 {
         Err(_) => {
             println!("sem-sh: fetch: TCP connect failed after {} ticks (~{} ms) ({}:{} via {})",
                 connect_ticks, connect_ms, host, port, ip);
-            return 1;
+            return Err(1);
         }
     };
     let req = format!(
@@ -314,25 +312,83 @@ fn do_fetch(url: &str) -> i32 {
     );
     if stream.write_all(req.as_bytes()).is_err() {
         println!("sem-sh: fetch: write failed");
-        return 1;
+        return Err(1);
     }
 
-    let mut body: Vec<u8> = Vec::new();
+    let mut response: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                body.extend_from_slice(&chunk[..n]);
-                if body.len() > 16384 {
-                    break;
+                if response.len() + n > limit {
+                    println!("sem-sh: fetch: response exceeds {} bytes", limit);
+                    return Err(1);
                 }
+                response.extend_from_slice(&chunk[..n]);
             }
             Err(_) => break,
         }
     }
-    print!("{}", String::from_utf8_lossy(&body));
-    0
+    Ok(response)
+}
+
+fn do_fetch(url: &str) -> i32 {
+    match http_get(url, 16384) {
+        Ok(response) => {
+            print!("{}", String::from_utf8_lossy(&response));
+            0
+        }
+        Err(rc) => rc,
+    }
+}
+
+fn do_agent_fetch(url: &str) -> i32 {
+    let response = match http_get(url, 16384) {
+        Ok(r) => r,
+        Err(rc) => return rc,
+    };
+    let header_end = match response.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => i,
+        None => {
+            println!("agent: fetched response has no complete HTTP header");
+            return 1;
+        }
+    };
+    let header = String::from_utf8_lossy(&response[..header_end]);
+    let ok = header.lines().next()
+        .and_then(|line| line.split_whitespace().nth(1)) == Some("200");
+    if !ok {
+        println!("agent: task fetch did not return HTTP 200");
+        return 1;
+    }
+    let body = &response[header_end + 4..];
+    if body.is_empty() || body.len() > 4096 {
+        println!("agent: task must contain 1..=4096 bytes (got {})", body.len());
+        return 1;
+    }
+    let task = match core::str::from_utf8(body) {
+        Ok(s) => s.trim(),
+        Err(_) => {
+            println!("agent: task is not UTF-8 text");
+            return 1;
+        }
+    };
+    if task.is_empty() {
+        println!("agent: task is empty");
+        return 1;
+    }
+    println!("agent: fetched task ({} bytes):\n{}", task.len(), task);
+    print!("agent: run this task? [y/N] ");
+    let approved = read_line()
+        .map(|s| matches!(s.trim(), "y" | "Y" | "yes" | "YES"))
+        .unwrap_or(false);
+    if !approved {
+        println!("agent: task denied");
+        return 1;
+    }
+    let rc = unsafe { syscall3(SYS_AGENT, 1, task.as_ptr() as u64, task.len() as u64) };
+    if rc == u64::MAX { 1 } else { rc as i32 }
 }
 
 /// Print every line of `text` containing `pat`; return whether any matched.
@@ -942,6 +998,7 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             println!("  brightness [N|up|down|restore]  internal-panel backlight");
             println!("  ask QUESTION        ask the OS's Claude agent (one-shot)");
             println!("  agent               open the split-pane agent terminal");
+            println!("  agent fetch URL     fetch a task, approve it locally, then run it");
             println!("  edit FILE           open the modal text editor (vi-style)");
             println!("  fetch URL           HTTP GET (http:// only)");
             println!("  usbinfo             dump xHCI port state + enum'd USB devices");
@@ -960,13 +1017,18 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             0
         }
         "agent" => {
-            // Hand off to the kernel-side split-pane agent TUI: a multi-turn
-            // Claude conversation over the framebuffer, reading the keyboard
-            // through the same line discipline as the shell. Blocks until the
-            // user leaves the agent (then control returns here). The kernel
-            // restores the console afterward. Needs a baked-in ANTHROPIC_KEY
-            // for live answers; without one it reports that and returns.
-            let rc = unsafe { syscall1(SYS_AGENT, 0) };
+            if argv.get(1).map(|s| s.as_str()) == Some("fetch") {
+                if argv.len() != 3 {
+                    println!("agent: usage: agent fetch <http-url>");
+                    return 2;
+                }
+                return do_agent_fetch(&argv[2]);
+            }
+            if argv.len() != 1 {
+                println!("agent: usage: agent | agent fetch <http-url>");
+                return 2;
+            }
+            let rc = unsafe { syscall3(SYS_AGENT, 0, 0, 0) };
             rc as i32
         }
         "edit" => {
@@ -1042,6 +1104,15 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             if rc == u64::MAX { 1 } else { 0 }
         }
         "rebuild" => {
+            if argv.get(1).map(|s| s.as_str()) == Some("fetch") {
+                if argv.len() != 5 {
+                    println!("rebuild: usage: rebuild fetch <http-url> <tag> <sha256-prefix>");
+                    return 2;
+                }
+                let spec = format!("{} {} {}", argv[2], argv[3], argv[4]);
+                let rc = unsafe { syscall3(SYS_REBUILD, 7, spec.as_ptr() as u64, spec.len() as u64) };
+                return if rc == u64::MAX { 1 } else { 0 };
+            }
             // M22a whole-image stage is kept for its QEMU harness; M22b's
             // physical chainstub accepts only strict kernel-ELF staging.
             let op: u64 = match argv.get(1).map(|s| s.as_str()) {
@@ -1052,7 +1123,7 @@ fn dispatch_argv(argv: &[String]) -> i32 {
                 Some("revert") => 5,
                 Some("stage-kernel") => 6,
                 _ => {
-                    println!("rebuild: usage: rebuild status | stage | stage-kernel | boot-next | keep | revert");
+                    println!("rebuild: usage: rebuild status | stage | stage-kernel | boot-next | keep | revert | fetch <url> <tag> <sha256-prefix>");
                     return 2;
                 }
             };

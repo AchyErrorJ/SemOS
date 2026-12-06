@@ -30,6 +30,12 @@ semfs-test = []
 # this kernel) so sem-sh runs it as its first command. Implies autocompile.
 # Off by default.
 selfdev80-test = ["autocompile"]
+# `agent47-test`: headless DEMO 47 agent protocol/tool regression, including
+# protected-path compilation when autocompile is enabled.
+agent47-test = ["autocompile"]
+# `agent-fetch-test`: fetch a harmless `exit` prompt over HTTP, approve it,
+# hand it to the agent TUI, and verify control returns to sem-sh.
+agent-fetch-test = ["net-extra"]
 # `greet93-test`: headless DEMO 93 headline demo for QEMU runs — a feeder
 # task types `greet` (unknown command) then `selfdev 93` on boot 1, and on
 # boot 2 verifies the agent-installed command survived a hard kill via the

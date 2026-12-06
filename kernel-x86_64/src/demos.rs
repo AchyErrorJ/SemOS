@@ -39,6 +39,15 @@ pub(crate) fn agent_demo() {
         println!("  [DEMO 47] FAIL: request framing");
     }
 
+    let k31_req = agent::build_request("k3.1-pro-highspeed", 4096, "", &msgs);
+    let k31_ok = k31_req.contains("\"reasoning_effort\":\"low\"")
+        && !k31_req.contains("\"thinking\":{\"type\":\"disabled\"}");
+    if k31_ok {
+        println!("  [DEMO 47] PASS: K3.1 Highspeed request keeps thinking enabled at low effort");
+    } else {
+        println!("  [DEMO 47] FAIL: K3.1 request thinking configuration");
+    }
+
     // 2. Parse a tool_use response (as Claude would return).
     let canned_tu = "{\"id\":\"msg_1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{\"path\":\"/agent-test.txt\"}}],\"stop_reason\":\"tool_use\"}";
     let r = agent::parse_response(canned_tu);
@@ -50,6 +59,24 @@ pub(crate) fn agent_demo() {
         println!("  [DEMO 47] PASS: parsed tool_use → name=read_file id=toolu_1 input has path");
     } else {
         println!("  [DEMO 47] FAIL: tool_use parse");
+    }
+
+    let thinking_response = agent::parse_response(
+        "{\"content\":[{\"type\":\"thinking\",\"thinking\":\"check the path\",\"signature\":\"sig123\"},{\"type\":\"tool_use\",\"id\":\"toolu_think\",\"name\":\"read_file\",\"input\":{\"path\":\"/agent-test.txt\"}}]}"
+    );
+    let thinking_ok = match &thinking_response.tool_use {
+        Some(t) => {
+            let assistant = Message::assistant_tool_use(t);
+            assistant.content_json.contains("\"type\":\"thinking\"")
+                && assistant.content_json.contains("\"signature\":\"sig123\"")
+                && assistant.content_json.contains("\"id\":\"toolu_think\"")
+        }
+        None => false,
+    };
+    if thinking_ok {
+        println!("  [DEMO 47] PASS: thinking blocks and signatures survive tool-turn replay");
+    } else {
+        println!("  [DEMO 47] FAIL: thinking block replay");
     }
 
     // 3. Tool dispatch: write_file then read_file (the inputs Claude sent).
@@ -103,6 +130,36 @@ pub(crate) fn agent_demo() {
         println!("  [DEMO 47] FAIL: append across 4096 bytes produced {} B", bytes.len());
     }
 
+    #[cfg(feature = "autocompile")]
+    let compile_ok = {
+        const OUT: &str = "/apps/agent-compile-test";
+        let compile_result = agent::run_tool(
+            "compile",
+            "{\"source\":\"/hello.rs\",\"out\":\"/apps/agent-compile-test\"}",
+        );
+        let elf = agent::run_tool("read_file", "{\"path\":\"/apps/agent-compile-test\"}");
+        let run_result = agent::run_tool("bash", "{\"command\":\"agent-compile-test\"}");
+        let ok = compile_result.contains("[command exited with status 0]")
+            && elf.starts_with("\u{7f}ELF")
+            && run_result.contains("Hello, world from bare-metal semos-rustc!")
+            && run_result.contains("[command exited with status 0]");
+        kernel_core::syscall::dispatch(
+            kernel_core::syscall::numbers::SYS_UNLINK,
+            OUT.as_ptr() as u64,
+            OUT.len() as u64,
+            0,
+            0,
+        );
+        if ok {
+            println!("  [DEMO 47] PASS: compile installs in /apps and PATH runs the ELF by bare name");
+        } else {
+            println!("  [DEMO 47] FAIL: compile/run got {:?} / {:?}", compile_result, run_result);
+        }
+        ok
+    };
+    #[cfg(not(feature = "autocompile"))]
+    let compile_ok = true;
+
     // 4. Parse a text response.
     let canned_txt = "{\"content\":[{\"type\":\"text\",\"text\":\"The file says it is OK.\"}]}";
     let rt = agent::parse_response(canned_txt);
@@ -141,7 +198,7 @@ pub(crate) fn agent_demo() {
         println!("  [DEMO 47] FAIL: repeated tool-call guard");
     }
 
-    if req_ok && tu_ok && tool_ok && json_ok && append_ok && text_ok && follow_ok && loop_ok {
+    if req_ok && k31_ok && tu_ok && thinking_ok && tool_ok && json_ok && append_ok && compile_ok && text_ok && follow_ok && loop_ok {
         println!("  [DEMO 47] => M22 stage A: agent protocol + tools work (read_file/write_file); next: live TLS");
     }
 }
@@ -308,7 +365,7 @@ pub(crate) fn agent_tui_demo() {
 pub(crate) fn agent_tui_stream_demo() {
     use crate::tui::{self, Tui};
 
-    let mut t: Box<Tui> = match Tui::new("kimi-k2.7") {
+    let mut t: Box<Tui> = match Tui::new("k3.1-pro-highspeed") {
         Some(t) => Box::new(t),
         None => {
             println!("  [DEMO 101] SKIPPED: no framebuffer");

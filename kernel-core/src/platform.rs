@@ -72,11 +72,10 @@ pub trait Platform: Send + Sync + 'static {
     fn llm_ask(&self, _prompt: &[u8], _out: &mut [u8]) -> usize { 0 }
 
     /// SYS_AGENT: run the interactive split-pane agent terminal (the shell's
-    /// `agent` builtin). Blocks in the caller's syscall context, driving a
-    /// framebuffer TUI chat loop off the real keyboard until the user exits;
-    /// returns 0 on a clean exit, non-zero if it couldn't run (e.g. headless).
-    /// Default: unavailable.
-    fn run_agent_tui(&self, _flags: u64) -> u64 { 0 }
+    /// `agent` builtin). An initial prompt is accepted only from the interactive
+    /// console after local approval. Blocks until the user exits; returns 0 on a
+    /// clean exit, non-zero if it couldn't run (e.g. headless). Default: unavailable.
+    fn run_agent_tui(&self, _flags: u64, _initial_prompt: Option<&str>) -> u64 { 0 }
 
     /// SYS_EDIT: run the modal text editor over the file named by the user
     /// pointer/len. Blocks in the caller's syscall context driving a framebuffer
@@ -127,7 +126,7 @@ pub trait Platform: Send + Sync + 'static {
     /// `rebuild` shell builtin) in the caller's context. The console gate
     /// for mutations is enforced by the dispatcher. Returns 0 on success,
     /// u64::MAX on error. Default: unavailable.
-    fn run_rebuild(&self, _op: u64) -> u64 { u64::MAX }
+    fn run_rebuild(&self, _op: u64, _spec: Option<&str>) -> u64 { u64::MAX }
 
     /// SYS_HUB: run one hub operation (DEMO 98, the `hub` shell builtin) in
     /// the caller's context. The console gate for start/stop is enforced by

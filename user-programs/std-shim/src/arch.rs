@@ -73,7 +73,7 @@ pub const SYS_TIME:         u64 = 70;  // () -> scheduler ticks (~62 Hz APIC)
 pub const SYS_SYSINFO:      u64 = 73;  // (buf,len>=24) -> 0; [used,free,free_blocks] u64 LE
 pub const SYS_PS:           u64 = 110; // (buf,len) -> task count; 24-byte records
 pub const SYS_ASK:          u64 = 111; // (prompt,len,out,outlen) -> answer length
-pub const SYS_AGENT:        u64 = 112; // (flags) -> 0/err; runs the interactive agent TUI
+pub const SYS_AGENT:        u64 = 112; // (flags,prompt_ptr,prompt_len) -> 0/err; interactive agent TUI
 pub const SYS_EDIT:         u64 = 113; // (path_ptr, path_len) -> 0/err; runs the modal editor
 pub const SYS_USBINFO:      u64 = 114; // () -> 0; dumps every USB port + enum'd slot to the TTY
 pub const SYS_USBENUM:      u64 = 115; // () -> port_count; re-runs xHCI port enumeration
@@ -99,7 +99,7 @@ pub const SYS_GET_VOUCH:    u64 = 134; // () -> (tier << 32) | remaining_secs, 0
 pub const SYS_SELFDEV:      u64 = 135; // (demo_n) -> 0/MAX; run self-dev demo 80|83|87|88 (console only)
 pub const SYS_SEMOSPKG:     u64 = 142; // (op, name_ptr, name_len) -> 0/MAX; semos-pkg: 1=update 2=list 3=fetch 4=install 5=remove (list read-only; rest console only)
 pub const SYS_HUB:           u64 = 145; // (op) -> 0/MAX; smart-home hub: 1=start 2=stop (console only) 3=intents
-pub const SYS_REBUILD:      u64 = 143; // (op) -> 0/MAX; self-rebuild slots: 1=status 2=stage 3=boot-next 4=keep 5=revert (status read-only; rest console only)
+pub const SYS_REBUILD:      u64 = 143; // (op[,spec_ptr,spec_len]) -> 0/MAX; 1=status 2=stage 3=boot-next 4=keep 5=revert 6=stage-kernel 7=fetch <url> <tag> <sha256> (status read-only; rest console only)
 
 /// SYS_TCP_READ/WRITE return this when the socket isn't ready yet (retry
 /// after yielding). Distinct from 0 (EOF) and u64::MAX (hard error).
