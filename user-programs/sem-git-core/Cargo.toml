@@ -1,0 +1,12 @@
+[package]
+name = "sem-git-core"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+name = "sem_git_core"
+path = "src/lib.rs"
+
+[dependencies]

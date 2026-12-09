@@ -56,6 +56,7 @@ pub const SYS_KB_POLL: u64 = 139;  // (out_ptr, out_len_bytes) -> n u32 events |
 pub const SYS_FB_CLAIM: u64 = 140; // (on) -> 0; 1 = claim screen+keyboard, 0 = release
 pub const SYS_FB_FLIP: u64 = 141;  // () -> 0 | MAX; vblank-latched double-buffer swap (claimed apps only)
 pub const SYS_LOGFILE: u64 = 144;  // () -> bytes appended | MAX; JSONL-append the log ring to LOG.TXT (console-only)
+pub const SYS_PANICLOG: u64 = 146; // (out_ptr,out_len) -> bytes | MAX-1 small buffer | MAX absent; tier-0 readable
 
 pub const SYS_FUTEX_WAIT:   u64 = 90;
 pub const SYS_FUTEX_WAKE:   u64 = 91;
@@ -85,7 +86,7 @@ pub const SYS_DEMOS:        u64 = 120; // () -> 0; run the full boot DEMO suite 
 pub const SYS_PAIR:         u64 = 121; // (qr_ptr,qr_len) -> 1/0; M56 pairing handshake (console only)
 pub const SYS_PAIRED:       u64 = 122; // () -> count; list paired devices
 pub const SYS_UNPAIR:       u64 = 124; // (id_ptr,id_len) -> 1/0; forget a device (console only)
-pub const SYS_NETLOG:       u64 = 132; // (target_ptr,target_len) -> bytes sent; UDP-send the kernel log ring
+pub const SYS_NETLOG:       u64 = 132; // (target_ptr,target_len) -> bytes sent; one-shot or start/stop/status stream control
 pub const SYS_FB_META:      u64 = 128; // (out_ptr,out_len>=64) -> 0/err
 pub const SYS_FB_BLIT:      u64 = 129; // (xy_pack,wh_pack,pixels_ptr,pixel_count) -> 0/err
 pub const SYS_MODESET:      u64 = 130; // (op) -> 0/err; guarded modeset control

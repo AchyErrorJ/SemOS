@@ -646,6 +646,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static SEM_SH_ELF: &[u8] = include_bytes!(
         "../../user-programs/sem-sh/target/x86_64-unknown-none/release/sem-sh"
     );
+    static SEM_GIT_ELF: &[u8] = include_bytes!(
+        "../../user-programs/sem-git/target/x86_64-unknown-none/release/sem-git"
+    );
     // M27 Phase 5b iter 5 — DEMO 80: rustc-on-SemOS. The 88 MB binary is
     // the full rustc compiler infrastructure plus the Cranelift codegen
     // stack statically linked into one Ring-3 ELF. Only linked under
@@ -663,6 +666,22 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static HELLO_RS_SOURCE: &[u8] = include_bytes!(
         "../../user-programs/semos-rustc/test-sources/hello.rs"
     );
+    #[cfg(feature = "autocompile")]
+    static ALLOC_SMOKE_SOURCE: &[u8] = include_bytes!(
+        "../../user-programs/semos-rustc/test-sources/alloc-smoke.rs"
+    );
+    #[cfg(feature = "autocompile")]
+    static RLIB_SMOKE_SOURCE: &[u8] = include_bytes!(
+        "../../user-programs/semos-rustc/test-sources/rlib-smoke.rs"
+    );
+    #[cfg(feature = "rlib-test")]
+    static RLIB_SRBL_SOURCES: [(&str, &[u8]); 5] = [
+        ("/src/tools/semos-srbl/src/lib.rs", include_bytes!("../../tools/semos-srbl/src/lib.rs")),
+        ("/src/tools/semos-srbl/src/crc32.rs", include_bytes!("../../tools/semos-srbl/src/crc32.rs")),
+        ("/src/tools/semos-srbl/src/decision.rs", include_bytes!("../../tools/semos-srbl/src/decision.rs")),
+        ("/src/tools/semos-srbl/src/record.rs", include_bytes!("../../tools/semos-srbl/src/record.rs")),
+        ("/src/tools/semos-srbl/src/sha256.rs", include_bytes!("../../tools/semos-srbl/src/sha256.rs")),
+    ];
     // Optional snake reference for graphical game development. It is not a
     // general-purpose template and the agent is not directed to read it.
     #[cfg(feature = "autocompile")]
@@ -769,6 +788,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         } else {
             println!("    [WARN] failed to register sem-sh.elf");
         }
+        if fs.add("sem-git.elf", kernel_core::fs::ramfs::FileType::Executable, SEM_GIT_ELF) {
+            println!("    Registered sem-git.elf ({} bytes, Git-compatible linear history)", SEM_GIT_ELF.len());
+        } else {
+            println!("    [WARN] failed to register sem-git.elf");
+        }
         #[cfg(feature = "autocompile")]
         {
         if fs.add("semos-rustc.elf", kernel_core::fs::ramfs::FileType::Executable, SEMOS_RUSTC_ELF) {
@@ -780,6 +804,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             println!("    Registered hello.rs ({} bytes, DEMO 80 source)", HELLO_RS_SOURCE.len());
         } else {
             println!("    [WARN] failed to register hello.rs");
+        }
+        if fs.add("alloc-smoke.rs", kernel_core::fs::ramfs::FileType::Regular, ALLOC_SMOKE_SOURCE) {
+            println!("    Registered alloc-smoke.rs ({} bytes, liballoc sysroot smoke)", ALLOC_SMOKE_SOURCE.len());
+        } else {
+            println!("    [WARN] failed to register alloc-smoke.rs");
+        }
+        if fs.add("rlib-smoke.rs", kernel_core::fs::ramfs::FileType::Regular, RLIB_SMOKE_SOURCE) {
+            println!("    Registered rlib-smoke.rs ({} bytes, on-box rlib consumer)", RLIB_SMOKE_SOURCE.len());
+        } else {
+            println!("    [WARN] failed to register rlib-smoke.rs");
         }
         }
     }
@@ -873,6 +907,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         } else {
             println!("    DEMO 80: /hello.rs registered ({} bytes) + /tmp dir", HELLO_RS_SOURCE.len());
         }
+        let _ = Namespace::create_file("/alloc-smoke.rs", SecurityTier::Public, ALLOC_SMOKE_SOURCE);
+        let _ = Namespace::create_file("/rlib-smoke.rs", SecurityTier::Public, RLIB_SMOKE_SOURCE);
+        #[cfg(feature = "rlib-test")]
+        {
+            for directory in ["/src", "/src/tools", "/src/tools/semos-srbl", "/src/tools/semos-srbl/src"] {
+                let _ = Namespace::mkdir(directory);
+            }
+            for (path, bytes) in RLIB_SRBL_SOURCES {
+                let _ = Namespace::create_file(path, SecurityTier::Public, bytes);
+            }
+        }
         let _ = Namespace::mkdir("/templates");
         if Namespace::create_file("/templates/snake.rs", SecurityTier::Public, SNAKE_TEMPLATE_SOURCE).is_err() {
             println!("    [WARN] failed to register /templates/snake.rs (agent template)");
@@ -960,6 +1005,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if let Some(slot) = context::spawn_task("init_loader", init_loader_task) {
         println!("    init_loader  (kernel mode)        slot {}", slot);
     }
+    if context::spawn_task("netlog", netlog_task).is_none() {
+        println!("[netlog] WARN: could not spawn continuous log task");
+    }
     println!();
 
     println!("====================================================================================================");
@@ -971,6 +1019,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Kernel idle loop — timer interrupts will preempt and schedule tasks
     loop {
         x86_64::instructions::hlt();
+    }
+}
+
+fn netlog_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    loop {
+        let _ = netlog::pump();
+        let _ = dispatch(SYS_SLEEP, 31, 0, 0, 0);
     }
 }
 
@@ -1108,6 +1164,20 @@ fn init_loader_task() {
             None => println!("[agent-fetch-test] could not spawn feeder task"),
         }
     }
+    #[cfg(feature = "source-test")]
+    {
+        match crate::context::spawn_task("source-test", source_test_task) {
+            Some(slot) => println!("[source-test] feeder task in slot {}", slot),
+            None => println!("[source-test] could not spawn feeder task"),
+        }
+    }
+    #[cfg(feature = "rlib-test")]
+    {
+        match crate::context::spawn_task("rlib-test", rlib_test_task) {
+            Some(slot) => println!("[rlib-test] feeder task in slot {}", slot),
+            None => println!("[rlib-test] could not spawn feeder task"),
+        }
+    }
 
     // `--features greet93-test`: headless DEMO 93 headline demo — two-boot
     // feeder (see greet93_test_task). Boot 1 types `greet` (expect: command
@@ -1179,6 +1249,30 @@ fn init_loader_task() {
         }
     }
 
+    #[cfg(feature = "git-test")]
+    {
+        match crate::context::spawn_task("git-test", git_test_task) {
+            Some(slot) => println!("[git-test] feeder task in slot {}", slot),
+            None => println!("[git-test] could not spawn feeder task"),
+        }
+    }
+
+    #[cfg(feature = "shell-edit-test")]
+    {
+        match crate::context::spawn_task("shell-edit-test", shell_edit_test_task) {
+            Some(slot) => println!("[shell-edit-test] feeder task in slot {}", slot),
+            None => println!("[shell-edit-test] could not spawn feeder task"),
+        }
+    }
+
+    #[cfg(feature = "alloc-test")]
+    {
+        match crate::context::spawn_task("alloc-test", alloc_test_task) {
+            Some(slot) => println!("[alloc-test] feeder task in slot {}", slot),
+            None => println!("[alloc-test] could not spawn feeder task"),
+        }
+    }
+
     // `--features tui-stress-test`: headless DEMO 101 — the agent TUI stream
     // stress repro (flooding write_file JSON + status-beat burst) with pixel
     // readback assertions. Runs once early, then parks.
@@ -1212,6 +1306,96 @@ fn init_loader_task() {
     // metal without serial, where a frozen framebuffer would otherwise be
     // indistinguishable from a panic'd or wedged kernel.
     idle_with_heartbeat();
+}
+
+#[cfg(feature = "alloc-test")]
+fn alloc_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for &b in b"semos-rustc /alloc-smoke.rs -o /tmp/alloc-smoke -C overflow-checks=off\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 240 * 62, 0, 0, 0);
+    for &b in b"/tmp/alloc-smoke\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    println!("[alloc-test] script complete");
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
+#[cfg(feature = "shell-edit-test")]
+fn shell_edit_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for &b in b"echo ac" {
+        tty::input_push(b);
+    }
+    let before = framebuffer::cursor_position();
+    for &b in b"\x1b[D" {
+        tty::input_push(b);
+    }
+    let after = framebuffer::cursor_position();
+    let moved = after.0 + 1 == before.0 || after.1 < before.1;
+    println!("[shell-edit-test] cursor_moved={}", moved);
+    for &b in b"b\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 3 * 62, 0, 0, 0);
+
+    for &b in b"echo ac" {
+        tty::input_push(b);
+    }
+    for &b in b"\x1b[D\x08b\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 3 * 62, 0, 0, 0);
+
+    for &b in b"\x1b[A\n" {
+        tty::input_push(b);
+    }
+    let _ = dispatch(SYS_SLEEP, 3 * 62, 0, 0, 0);
+    println!("[shell-edit-test] script complete");
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
+#[cfg(feature = "git-test")]
+fn git_test_task() {
+    use kernel_core::fs::paths::Namespace;
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    let persisted = Namespace::resolve("/repo/.git/HEAD").is_ok();
+    let boot1: &[(&str, u64)] = &[
+        ("sem-git init /repo\n", 2),
+        ("sem-git remote /repo 10.0.2.2:9419\n", 2),
+        ("echo one > /repo/hello.txt\n", 2),
+        ("sem-git commit /repo first SemOS commit\n", 20),
+        ("sem-git status /repo\n", 20),
+        ("echo two > /repo/hello.txt\n", 2),
+        ("sem-git commit /repo second SemOS commit\n", 25),
+        ("sem-git log /repo\n", 5),
+    ];
+    let boot2: &[(&str, u64)] = &[
+        ("sem-git log /repo\n", 5),
+        ("sem-git status /repo\n", 3),
+        ("cat /repo/hello.txt\n", 3),
+    ];
+    for &(line, pause) in if persisted { boot2 } else { boot1 } {
+        for &b in line.as_bytes() {
+            tty::input_push(b);
+        }
+        let _ = dispatch(SYS_SLEEP, pause * 62, 0, 0, 0);
+    }
+    println!("[git-test] script complete (persisted={})", persisted);
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
 }
 
 /// `--features vouch-test` feeder task: types the session-vouch flow into the
@@ -1388,6 +1572,62 @@ fn agent_fetch_test_task() {
     }
 }
 
+#[cfg(feature = "source-test")]
+fn source_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    fn push(command: &str) {
+        for &byte in command.as_bytes() {
+            tty::input_push(byte);
+        }
+    }
+    let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
+    let command = alloc::format!(
+        "source fetch http://10.0.2.2:8000/semos-kernel-source.tar {}\n",
+        option_env!("SEMOS_SOURCE_TEST_HASH").unwrap_or("missing")
+    );
+    push(&command);
+    let _ = dispatch(SYS_SLEEP, 180 * 62, 0, 0, 0);
+    push("sem-git init /src\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("sem-git commit /src initial on-box source import\n");
+    let _ = dispatch(SYS_SLEEP, 120 * 62, 0, 0, 0);
+    push("sem-git log /src\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("cat /src/tools/semos-srbl/src/lib.rs\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    println!("[source-test] script complete");
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
+#[cfg(feature = "rlib-test")]
+fn rlib_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    fn push(command: &str) {
+        for &byte in command.as_bytes() {
+            tty::input_push(byte);
+        }
+    }
+    let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
+    push("semos-rustc --crate-name semos_srbl --crate-type lib --edition=2021 --emit=metadata,link -o /tmp/libsemos_srbl.rlib /src/tools/semos-srbl/src/lib.rs -C opt-level=0\n");
+    let _ = dispatch(SYS_SLEEP, 120 * 62, 0, 0, 0);
+    push("sem-git init /tmp\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("sem-git remote /tmp 10.0.2.2:9419\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("sem-git commit /tmp export onbox rlib\n");
+    let _ = dispatch(SYS_SLEEP, 60 * 62, 0, 0, 0);
+    push("semos-rustc /rlib-smoke.rs -o /tmp/rlib-smoke --extern semos_srbl=/tmp/libsemos_srbl.rlib -C overflow-checks=off\n");
+    let _ = dispatch(SYS_SLEEP, 240 * 62, 0, 0, 0);
+    push("/tmp/rlib-smoke\n");
+    let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
+    println!("[rlib-test] script complete");
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
 /// `--features greet93-test` feeder: the DEMO 93 two-boot state machine.
 ///   boot 1 (/apps/greet absent): type `greet` — sem-sh answers
 ///     "command not found", the unknown-command beat — then `selfdev 93`.
@@ -1513,23 +1753,65 @@ fn pkg_test_task() {
 
 fn run_trial_health_gate() -> bool {
     use kernel_core::fs::paths::Namespace;
+    use kernel_core::semantic::object::SecurityTier;
+    use kernel_core::syscall::{dispatch, numbers::*};
+
+    const HEALTH_FILE: &str = "/tmp/rebuild-health.bin";
+    const HEALTH_PAYLOAD: &[u8] = b"SemOS trial disk read/write proof\n";
 
     let journal_ok = kernel_core::semantic::journal::is_mounted();
     let ns_ok = Namespace::resolve("/tmp").is_ok();
+    let _ = Namespace::unlink(HEALTH_FILE);
+    let mut disk_rw = Namespace::create_file(HEALTH_FILE, SecurityTier::Public, HEALTH_PAYLOAD).is_ok();
+    if disk_rw {
+        let mut readback = [0u8; 64];
+        disk_rw = match Namespace::read_file_into(HEALTH_FILE, &mut readback) {
+            Ok(n) => n == HEALTH_PAYLOAD.len() && readback[..n] == *HEALTH_PAYLOAD,
+            Err(_) => false,
+        };
+    }
+    disk_rw &= Namespace::unlink(HEALTH_FILE).is_ok();
+
     let spawn_ok =
         demo80_spawn_wait_noabort("/bin/sem-sh", &["/bin/sem-sh", "-c", "true"], 3) == Some(0);
+    let pid = dispatch(SYS_GETPID, 0, 0, 0, 0);
+    let tick = dispatch(SYS_TIME, 0, 0, 0, 0);
+    let mut heap = [0u64; 3];
+    let sysinfo = dispatch(SYS_SYSINFO, heap.as_mut_ptr() as u64, 24, 0, 0);
+    let syscalls_ok = pid != 0 && pid != u64::MAX && tick != u64::MAX && sysinfo == 0;
+    let netlog_ok = netlog::health_ping();
+
     #[cfg(feature = "rng-health")]
     let rng_ok = virtio::rng::entropy_ok();
     #[cfg(not(feature = "rng-health"))]
     let rng_ok = true;
-    if journal_ok && ns_ok && spawn_ok && rng_ok {
+
+    let checks_ok = journal_ok && ns_ok && disk_rw && spawn_ok && syscalls_ok && netlog_ok && rng_ok;
+    println!(
+        "[rebuild] health checks: journal={} ns={} disk_rw={} spawn={} syscalls={} netlog={} rng={}",
+        journal_ok, ns_ok, disk_rw, spawn_ok, syscalls_ok, netlog_ok, rng_ok
+    );
+    let _ = netlog::pump();
+
+    // The same record is readable through `paniclog` after a fallback boot.
+    // Refuse HEALTHY when this second postmortem channel cannot be written.
+    let reason = alloc::format!(
+        "trial health checks={} tag={} journal={} ns={} disk_rw={} spawn={} syscalls={} netlog={} rng={}",
+        checks_ok, SEMOS_BUILD_TAG, journal_ok, ns_ok, disk_rw, spawn_ok, syscalls_ok, netlog_ok, rng_ok
+    );
+    let postmortem_ok = panic_dump::dump(reason.as_bytes()).is_some();
+    let passed = checks_ok && postmortem_ok;
+    println!("[rebuild] health postmortem_snapshot={} overall={}", postmortem_ok, passed);
+
+    // Also retain the conventional FAT log when a SEMOS_LOG partition exists.
+    let _ = logfile::run();
+    let _ = netlog::pump();
+
+    if passed {
         rebuild::mark_healthy();
         true
     } else {
-        println!(
-            "[rebuild] health gate FAILED: journal={} ns={} spawn={} rng={}",
-            journal_ok, ns_ok, spawn_ok, rng_ok
-        );
+        println!("[rebuild] health gate FAILED — staying TRIAL");
         false
     }
 }
@@ -1591,6 +1873,13 @@ fn rebuild_test_task() {
                 tty::input_push(b);
             }
             println!("[production-health-test] typed keep after production HEALTHY");
+        }
+        #[cfg(feature = "rebuild-panic-test")]
+        {
+            println!("[postmortem-test] deliberate trial panic follows");
+            let _ = netlog::pump();
+            let _ = dispatch(SYS_SLEEP, 62, 0, 0, 0);
+            panic!("SEMOS_DELIBERATE_TRIAL_PANIC");
         }
         #[cfg(all(not(feature = "production-health-test"), feature = "rebuild-sabotage"))]
         {
@@ -1665,6 +1954,14 @@ fn rebuild_test_task() {
                     let _ = dispatch(SYS_SLEEP, pause * 62, 0, 0, 0);
                 }
                 println!("[rebuild-test] sabotage trial armed — reboot into it");
+            }
+            #[cfg(feature = "rebuild-panic-test")]
+            Some(rebuild::SRBL_REVERTED) => {
+                for &b in b"paniclog\n" {
+                    tty::input_push(b);
+                }
+                let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
+                println!("[postmortem-test] fallback issued tier-0 paniclog read");
             }
             other => {
                 println!("[rebuild-test] nothing to do (state {:?})", other);
@@ -3715,15 +4012,59 @@ const PKG_MIRROR_LBA: u64 = 16;
 const PKG_MIRROR_MAGIC: &[u8; 8] = b"SEMREG01";
 
 static mut SEMOS_STATE_PARTITION: Option<kernel_core::drivers::partition::PartitionBlock> = None;
+static mut LOCKED_PERSIST: Option<LockedPersistBlock> = None;
+
+/// All journal, SRBL, drop-zone, and postmortem I/O shares this lock. Raw
+/// drivers have one request scratch area and cannot tolerate interleaved tasks.
+struct LockedPersistBlock {
+    parent: &'static dyn kernel_core::drivers::BlockDevice,
+    io: kernel_core::sync::Mutex<()>,
+}
+
+impl LockedPersistBlock {
+    fn new(parent: &'static dyn kernel_core::drivers::BlockDevice) -> Self {
+        Self { parent, io: kernel_core::sync::Mutex::new(()) }
+    }
+
+    fn lock_io(&self) -> kernel_core::drivers::DriverResult<kernel_core::sync::MutexGuard<'_, ()>> {
+        if panic_dump::panicking() {
+            self.io.try_lock().ok_or(kernel_core::drivers::DriverError::WouldBlock)
+        } else {
+            Ok(self.io.lock())
+        }
+    }
+}
+
+impl kernel_core::drivers::BlockDevice for LockedPersistBlock {
+    fn read_blocks(&self, block: u64, buf: &mut [u8]) -> kernel_core::drivers::DriverResult<()> {
+        let _io = self.lock_io()?;
+        self.parent.read_blocks(block, buf)
+    }
+
+    fn write_blocks(&self, block: u64, buf: &[u8]) -> kernel_core::drivers::DriverResult<()> {
+        let _io = self.lock_io()?;
+        self.parent.write_blocks(block, buf)
+    }
+
+    fn flush(&self) -> kernel_core::drivers::DriverResult<()> {
+        let _io = self.lock_io()?;
+        self.parent.flush()
+    }
+
+    fn block_size(&self) -> usize { self.parent.block_size() }
+    fn block_count(&self) -> u64 { self.parent.block_count() }
+    fn is_read_only(&self) -> bool { self.parent.is_read_only() }
+    fn name(&self) -> &'static str { self.parent.name() }
+}
 
 /// Prefer a bounded GPT SEMOS_STATE partition on an internal disk or USB.
 /// Legacy raw virtio/USB media remains supported for existing QEMU images and
-/// recovery sticks. Every consumer sees partition-relative LBAs; the wrapper
-/// rejects reads and writes beyond the partition boundary.
+/// recovery sticks. Every consumer sees partition-relative LBAs and the same
+/// serialization boundary, including panic-time best-effort I/O.
 pub(crate) fn persist_disk() -> Option<&'static dyn kernel_core::drivers::BlockDevice> {
     unsafe {
-        if let Some(partition) = &SEMOS_STATE_PARTITION {
-            return Some(partition);
+        if let Some(locked) = &LOCKED_PERSIST {
+            return Some(locked);
         }
     }
     for name in ["sata0", "nvme0", "usb0", "virtio0"] {
@@ -3745,7 +4086,10 @@ pub(crate) fn persist_disk() -> Option<&'static dyn kernel_core::drivers::BlockD
         );
         unsafe {
             SEMOS_STATE_PARTITION = Some(partition);
-            return SEMOS_STATE_PARTITION.as_ref().map(|p| p as &dyn kernel_core::drivers::BlockDevice);
+            let parent = SEMOS_STATE_PARTITION.as_ref().unwrap()
+                as &dyn kernel_core::drivers::BlockDevice;
+            LOCKED_PERSIST = Some(LockedPersistBlock::new(parent));
+            return LOCKED_PERSIST.as_ref().map(|p| p as &dyn kernel_core::drivers::BlockDevice);
         }
     }
     for name in ["virtio0", "usb0"] {
@@ -3753,7 +4097,10 @@ pub(crate) fn persist_disk() -> Option<&'static dyn kernel_core::drivers::BlockD
             continue;
         };
         if dev.block_size() == 512 {
-            return Some(dev);
+            unsafe {
+                LOCKED_PERSIST = Some(LockedPersistBlock::new(dev));
+                return LOCKED_PERSIST.as_ref().map(|p| p as &dyn kernel_core::drivers::BlockDevice);
+            }
         }
     }
     None
@@ -4646,21 +4993,24 @@ fn enable_sse() {
 fn panic(info: &PanicInfo) -> ! {
     use core::fmt::Write;
 
+    panic_dump::enter_panic();
     println!();
     println!("!!! KERNEL PANIC !!!");
     println!("{}", info);
+    let netlog_bytes = netlog::panic_flush();
+    if netlog_bytes != 0 {
+        println!("[netlog] panic flush handed {} bytes to the NIC", netlog_bytes);
+    }
 
-    // Best-effort: format the panic message into a stack buffer and persist a
-    // panic snapshot (scrollback ring + reason) to the end of the first
-    // available block device, so it can be recovered post-mortem from another
-    // OS (HxD / dd to the last 130 sectors; look for "PANICLOG" magic).
+    // Persist the scrollback and reason inside the bounded persistence region.
+    // Automatic fallback can then expose this exact record through `paniclog`.
     let mut reason_buf = [0u8; 384];
     let mut w = panic_dump::BufWriter { buf: &mut reason_buf, n: 0 };
     let _ = write!(&mut w, "{}", info);
     let written = w.n;
     match panic_dump::dump(&reason_buf[..written]) {
-        Some(name) => println!("[panic-dump] wrote panic snapshot to {}; recover with HxD at last 130 sectors", name),
-        None => println!("[panic-dump] no block device available — only the framebuffer print above"),
+        Some(name) => println!("[panic-dump] wrote panic snapshot to {}; run `paniclog` after fallback", name),
+        None => println!("[panic-dump] no writable persistence region — only the framebuffer print above"),
     }
 
     loop {

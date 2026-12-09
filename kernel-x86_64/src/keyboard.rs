@@ -508,11 +508,8 @@ pub fn handle_scancode(scancode: u8) {
         }
     }
 
-    // Diagnostic: when Fn is held, log the raw scancode of any other
-    // non-extended key so we can discover additional Fn+Fx combos.
-    if kb.fn_key {
-        crate::println!("[kbd] Fn+key scancode 0x{:02X}", scancode);
-    }
+    // Fn remains a modifier for brightness hotkeys, but ordinary keys pass
+    // through without printing diagnostics over the interactive shell.
 
     if (scancode as usize) >= SCANCODE_TABLE.len() {
         return;

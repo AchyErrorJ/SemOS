@@ -50,9 +50,12 @@ kernel. The boot switch becomes identical on QEMU and the T540p.
    `SEMOS_STATE` partition when present, otherwise legacy raw virtio/USB media.
    `persist_disk()` selects that region; the record and slots use fixed
    compile-time LBAs relative to it (`rebuild.rs:30-35`): record 8190/8191,
-   slot A 262144, slot B 524288, drop zone 786432. The chainstub discovers the
-   same GPT partition through whole-disk UEFI handles. Nothing in the boot ESP
-   is involved, and M22b adds no new inner-layout LBAs.
+   slot A 262144, slot B 524288, drop zone 786432. The drop zone is bounded
+   before LBA 1048446; the final 130 sectors of the persistence region hold a
+   PANICLOG panic/trial-health snapshot readable from SemOS with `paniclog`.
+   The chainstub discovers the same GPT partition through whole-disk UEFI
+   handles. Nothing in the boot ESP is involved, and M22b adds no new
+   inner-layout LBAs.
 
 The missing pieces are exactly three:
 
@@ -201,8 +204,11 @@ kernel file is the "A source" (fallback + factory default) in DEMO 102.
   not necessarily physically contiguous.
 - **`boot_check()`**: retains the kernel-side watchdog increment and the
   stale-TRIAL revert path. Normal interactive builds spawn a production
-  health task that checks the journal, the persistent `/tmp` namespace, and a
-  fenced shell spawn, then marks the trial HEALTHY; the user still runs
+  health task that proves a journaled `/tmp` write/read/delete, a fenced shell
+  spawn, syscall spot-checks, a UDP netlog marker, optional RNG, and a
+  persistent PANICLOG health snapshot before marking the trial HEALTHY.
+  Trial builds therefore set `SEMOS_NETLOG_TARGET`; the health result goes to
+  both netlog and the snapshot readable after fallback. The user still runs
   `rebuild keep` explicitly. The QEMU feeder uses the same health helper.
 - **`status`**: print `trial_count` and the shared `semos-srbl` decision
   table's next boot source.
@@ -242,7 +248,10 @@ sudo python3 tools/write-m22b-dropzone.py /dev/sdX out/metal-b.elf METAL-B --yes
 The normal interactive health path is also covered by
 `tools/run-production-health-qemu.sh`: two chainstub boots, with the
 production task (not the test feeder) marking the candidate HEALTHY before
-`rebuild keep` promotes it.
+`rebuild keep` promotes it. It asserts the expanded checks and receives the
+live UDP health marker. `tools/run-postmortem-qemu.sh` separately boots a
+deliberately panicking trial, proves automatic chainstub fallback, and reads
+the saved reason from the known-good kernel through tier-0 `paniclog`.
 
 ## 6. Anti-brick fixtures (the open review tail)
 

@@ -4,18 +4,17 @@
   Read a SemOS panic dump from a block device or disk image.
 
 .DESCRIPTION
-  After a kernel panic, SemOS writes a 65 KiB snapshot (header + scrollback
-  ring) to the last 130 sectors of the first available block device — see
-  kernel-x86_64/src/panic_dump.rs.
+  On legacy raw SemOS media, a panic writes a 65 KiB snapshot (header +
+  scrollback ring) to the final 130 sectors — see panic_dump.rs. GPT systems
+  instead place it at the end of the SEMOS_STATE partition; read those from
+  the fallback kernel with `paniclog`, not from the physical disk end.
 
-  This script reads that area from a raw disk OR a QEMU disk image file using
-  only built-in PowerShell — no third-party tool (HxD etc.) required. The
-  scrollback content is plain ASCII; the script prints it directly.
+  This script reads the legacy raw area from a disk image using only built-in
+  PowerShell. The scrollback content is plain ASCII and is printed directly.
 
 .PARAMETER Path
-  Path to the device or image file. Examples:
-    \\.\PhysicalDrive2                  (raw physical drive — admin shell)
-    F:\Software\ArmKernel3\sata.img     (QEMU disk image)
+  Path to a legacy raw SemOS disk image. Example:
+    F:\Software\ArmKernel3\sata.img
 
 .PARAMETER SectorSize
   Sector size of the underlying device. Defaults to 512. Override if the
@@ -25,9 +24,8 @@
   .\tools\read-panic-log.ps1 -Path F:\Software\ArmKernel3\sata.img
 
 .EXAMPLE
-  # From an elevated PowerShell — replace the drive number with whatever
-  # `Get-Disk` shows for the T540's SATA SSD.
-  .\tools\read-panic-log.ps1 -Path \\.\PhysicalDrive2
+  # GPT systems: boot the known-good SemOS kernel and run:
+  paniclog
 #>
 param(
     [Parameter(Mandatory=$true)] [string] $Path,

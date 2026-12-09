@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 semos-std = { path = "../std-shim" }
+semos-srbl = { path = "../../tools/semos-srbl" }
 
 [profile.release]
 panic = "abort"

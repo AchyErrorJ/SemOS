@@ -14,7 +14,7 @@
 #![no_main]
 
 use semos_std::arch::{
-    syscall0, syscall1, syscall2, syscall3, syscall4, SYS_AGENT, SYS_ASK, SYS_BACKLIGHT, SYS_CLOSE, SYS_DEMOS, SYS_DUP, SYS_DUP2, SYS_EDIT, SYS_FBINFO, SYS_FLASH_SYSROOT, SYS_MODESET, SYS_NETINFO, SYS_NETLOG, SYS_LOGFILE, SYS_OPEN, SYS_PAIR, SYS_PAIRED, SYS_SELFDEV, SYS_SEMOSPKG, SYS_REBUILD, SYS_HUB, SYS_UNPAIR, SYS_TTY_SUPPRESS, SYS_USBENUM, SYS_USBINFO, SYS_VOUCH, SYS_VOUCHES, SYS_VOUCH_SESSION, SYS_GET_VOUCH, SYS_WIFI_SCAN, SYS_WIFI_CONNECT,
+    syscall0, syscall1, syscall2, syscall3, syscall4, SYS_AGENT, SYS_ASK, SYS_BACKLIGHT, SYS_CLOSE, SYS_DEMOS, SYS_DUP, SYS_DUP2, SYS_EDIT, SYS_FBINFO, SYS_FLASH_SYSROOT, SYS_MODESET, SYS_NETINFO, SYS_NETLOG, SYS_LOGFILE, SYS_PANICLOG, SYS_OPEN, SYS_PAIR, SYS_PAIRED, SYS_SELFDEV, SYS_SEMOSPKG, SYS_REBUILD, SYS_HUB, SYS_UNPAIR, SYS_TTY_SUPPRESS, SYS_USBENUM, SYS_USBINFO, SYS_VOUCH, SYS_VOUCHES, SYS_VOUCH_SESSION, SYS_GET_VOUCH, SYS_WIFI_SCAN, SYS_WIFI_CONNECT,
     SYS_PIPE, SYS_PS, SYS_READ, SYS_READDIR, SYS_SEEK, SYS_SLEEP, SYS_STAT, SYS_SYSINFO, SYS_TIME,
     SYS_TRUNCATE,
 };
@@ -253,8 +253,8 @@ fn is_builtin(name: &str) -> bool {
     matches!(
         name,
         "echo" | "pwd" | "cd" | "exit" | "true" | "false" | "cat" | "ls" | "which" | "env"
-            | "grep" | "ps" | "free" | "uptime" | "ask" | "fetch" | "help" | "agent" | "edit"
-            | "fbinfo" | "brightness" | "modeset" | "usbinfo" | "usbenum" | "netinfo" | "netlog" | "log" | "flash-sysroot" | "wifi"
+            | "grep" | "ps" | "free" | "uptime" | "ask" | "fetch" | "source" | "help" | "agent" | "edit"
+            | "fbinfo" | "brightness" | "modeset" | "usbinfo" | "usbenum" | "netinfo" | "netlog" | "log" | "paniclog" | "flash-sysroot" | "wifi"
             | "vouch" | "unvouch" | "vouches" | "sleep" | "demos" | "selfdev" | "semos" | "rebuild" | "hub" | "pair" | "paired" | "unpair"
     )
 }
@@ -331,6 +331,312 @@ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, i32> {
         }
     }
     Ok(response)
+}
+
+struct SourceStream {
+    stream: TcpStream,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    content_len: usize,
+    consumed: usize,
+    hasher: semos_srbl::Sha256,
+    last_progress: u64,
+}
+
+impl SourceStream {
+    fn read_some(&mut self, out: &mut [u8]) -> Result<usize, String> {
+        if self.pending_pos < self.pending.len() {
+            let count = core::cmp::min(out.len(), self.pending.len() - self.pending_pos);
+            out[..count].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + count]);
+            self.pending_pos += count;
+            self.hasher.update(&out[..count]);
+            self.consumed += count;
+            return Ok(count);
+        }
+        if self.consumed == self.content_len {
+            return Ok(0);
+        }
+        let remaining = self.content_len - self.consumed;
+        let count = core::cmp::min(out.len(), remaining);
+        self.last_progress = unsafe { syscall0(SYS_TIME) };
+        match self.stream.read(&mut out[..count]) {
+            Ok(0) => {
+                let now = unsafe { syscall0(SYS_TIME) };
+                if now.saturating_sub(self.last_progress) > 30 * 62 {
+                    return Err(format!("source download stalled after {} archive bytes", self.consumed));
+                }
+                unsafe { syscall1(SYS_SLEEP, 1) };
+                Ok(0)
+            }
+            Ok(count) => {
+                self.hasher.update(&out[..count]);
+                self.consumed += count;
+                self.last_progress = unsafe { syscall0(SYS_TIME) };
+                Ok(count)
+            }
+            Err(_) => Err("connection closed before the source archive completed".into()),
+        }
+    }
+
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), String> {
+        let mut offset = 0usize;
+        while offset < out.len() {
+            let count = self.read_some(&mut out[offset..])?;
+            if count == 0 && self.consumed == self.content_len {
+                return Err("truncated source archive".into());
+            }
+            offset += count;
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, mut count: usize) -> Result<(), String> {
+        let mut buffer = [0u8; 1024];
+        while count != 0 {
+            let take = core::cmp::min(count, buffer.len());
+            self.read_exact(&mut buffer[..take])?;
+            count -= take;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<([u8; 32], usize), String> {
+        let mut buffer = [0u8; 1024];
+        while self.consumed < self.content_len {
+            let count = self.read_some(&mut buffer)?;
+            if count == 0 && self.consumed < self.content_len {
+                return Err("truncated source archive".into());
+            }
+        }
+        Ok((self.hasher.clone().finalize(), self.consumed))
+    }
+}
+
+fn source_hash(text: &str) -> Result<([u8; 32], usize), String> {
+    if text.len() < 12 || text.len() > 64 || text.len() % 2 != 0 {
+        return Err("SHA-256 prefix must contain 12-64 hexadecimal characters".into());
+    }
+    let mut hash = [0u8; 32];
+    for (index, slot) in hash.iter_mut().enumerate().take(text.len() / 2) {
+        let pair = &text[index * 2..index * 2 + 2];
+        *slot = u8::from_str_radix(pair, 16).map_err(|_| "invalid SHA-256 prefix")?;
+    }
+    Ok((hash, text.len() / 2))
+}
+
+fn source_connect(url: &str) -> Result<SourceStream, String> {
+    let rest = url.strip_prefix("http://").ok_or("only http:// source URLs are supported")?;
+    let (hostport, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.find(':') {
+        Some(index) => (
+            &hostport[..index],
+            hostport[index + 1..].parse::<u16>().map_err(|_| "invalid source port")?,
+        ),
+        None => (hostport, 80),
+    };
+    let ip = semos_std::net::resolve(host).ok_or("source DNS resolution failed")?;
+    println!("source: connecting to {}:{}", ip, port);
+    let mut stream = TcpStream::connect_addr(ip, port).map_err(|_| "source TCP connect failed")?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: semos-source\r\nConnection: close\r\n\r\n",
+        path, hostport
+    );
+    stream.write_all(request.as_bytes()).map_err(|_| "source HTTP request failed")?;
+
+    let mut response = Vec::new();
+    let header_end;
+    let mut last_progress = unsafe { syscall0(SYS_TIME) };
+    loop {
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if unsafe { syscall0(SYS_TIME) }.saturating_sub(last_progress) > 30 * 62 {
+                    return Err("source HTTP headers timed out".into());
+                }
+                unsafe { syscall1(SYS_SLEEP, 1) };
+            }
+            Ok(count) => {
+                last_progress = unsafe { syscall0(SYS_TIME) };
+                response.extend_from_slice(&chunk[..count]);
+                if response.len() > 16384 {
+                    return Err("source HTTP headers are too large".into());
+                }
+                if let Some(index) = response.windows(4).position(|window| window == b"\r\n\r\n") {
+                    header_end = index;
+                    break;
+                }
+            }
+            Err(_) => return Err("connection closed before source HTTP headers completed".into()),
+        }
+    }
+    let body_start = header_end + 4;
+    let headers = core::str::from_utf8(&response[..header_end]).map_err(|_| "invalid source HTTP headers")?;
+    let ok = headers.lines().next().and_then(|line| line.split_whitespace().nth(1)) == Some("200");
+    if !ok {
+        return Err("source fetch did not return HTTP 200".into());
+    }
+    if headers.to_lowercase().contains("transfer-encoding: chunked") {
+        return Err("chunked source responses are not supported".into());
+    }
+    let content_len = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .ok_or("source response has no valid Content-Length")?;
+    if content_len == 0 || response.len() - body_start > content_len {
+        return Err("invalid source Content-Length".into());
+    }
+    println!("source: downloading {} bytes", content_len);
+    Ok(SourceStream {
+        stream,
+        pending: response[body_start..].to_vec(),
+        pending_pos: 0,
+        content_len,
+        consumed: 0,
+        hasher: semos_srbl::Sha256::new(),
+        last_progress,
+    })
+}
+
+fn tar_text(field: &[u8]) -> Result<&str, String> {
+    let end = field.iter().position(|&byte| byte == 0).unwrap_or(field.len());
+    core::str::from_utf8(&field[..end]).map_err(|_| "source archive path is not UTF-8".into())
+}
+
+fn tar_size(field: &[u8]) -> Result<usize, String> {
+    let text = tar_text(field)?.trim();
+    usize::from_str_radix(text, 8).map_err(|_| "invalid source archive file size".into())
+}
+
+fn source_path(name: &str) -> Result<String, String> {
+    if name.starts_with('/') || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err(format!("unsafe source archive path: {}", name));
+    }
+    if name == ".git" || name.starts_with(".git/") || name.contains("/.git/") {
+        return Err("source archive may not replace repository metadata".into());
+    }
+    Ok(format!("/src/{}", name))
+}
+
+fn source_mkdirs(path: &str) -> Result<(), String> {
+    for (index, byte) in path.bytes().enumerate() {
+        if byte == b'/' && index > 1 {
+            let _ = fs::create_dir(&path[..index]);
+        }
+    }
+    let _ = fs::create_dir(path);
+    match fs::stat(path) {
+        Some(stat) if stat.is_dir() => Ok(()),
+        _ => Err(format!("cannot create source directory {}", path)),
+    }
+}
+
+fn source_parent(path: &str) -> Result<(), String> {
+    if let Some(index) = path.rfind('/') {
+        source_mkdirs(&path[..index])?;
+    }
+    Ok(())
+}
+
+fn extract_source(mut stream: SourceStream) -> Result<(usize, [u8; 32], usize), String> {
+    source_mkdirs("/src")?;
+    let mut files = 0usize;
+    let mut long_name: Option<String> = None;
+    loop {
+        let mut header = [0u8; 512];
+        stream.read_exact(&mut header)?;
+        if header.iter().all(|&byte| byte == 0) {
+            stream.read_exact(&mut header)?;
+            if !header.iter().all(|&byte| byte == 0) {
+                return Err("invalid source archive terminator".into());
+            }
+            break;
+        }
+        let size = tar_size(&header[124..136])?;
+        let padded = size.checked_add(511).ok_or("source file size overflow")? & !511;
+        let kind = header[156];
+        if kind == b'L' {
+            if size == 0 || size > 4096 {
+                return Err("invalid source long-name record".into());
+            }
+            let mut bytes = Vec::new();
+            bytes.resize(size, 0);
+            stream.read_exact(&mut bytes)?;
+            let end = bytes.iter().position(|&byte| byte == 0 || byte == b'\n').unwrap_or(bytes.len());
+            long_name = Some(String::from(
+                core::str::from_utf8(&bytes[..end]).map_err(|_| "invalid source long name")?,
+            ));
+            stream.skip(padded - size)?;
+            continue;
+        }
+        let mut name = match long_name.take() {
+            Some(name) => name,
+            None => String::from(tar_text(&header[..100])?),
+        };
+        let prefix = tar_text(&header[345..500])?;
+        if !prefix.is_empty() {
+            name = format!("{}/{}", prefix, name);
+        }
+        if kind == 0 || kind == b'0' {
+            if size > 2 * 1024 * 1024 {
+                return Err(format!("source file exceeds the SemFS limit: {}", name));
+            }
+            let path = source_path(&name)?;
+            source_parent(&path)?;
+            let mut bytes = Vec::new();
+            bytes.resize(size, 0);
+            stream.read_exact(&mut bytes)?;
+            fs::write(&path, &bytes).map_err(|_| format!("cannot write {}", path))?;
+            files += 1;
+            if files % 4 == 0 {
+                println!("source: extracted {} files ({} archive bytes)", files, stream.consumed);
+            }
+        } else if kind == b'5' {
+            let path = source_path(&name)?;
+            source_mkdirs(&path)?;
+        } else if matches!(kind, b'1' | b'2') {
+            return Err("source archive links are not supported".into());
+        } else {
+            stream.skip(size)?;
+        }
+        stream.skip(padded - size)?;
+    }
+    let (hash, bytes) = stream.finish()?;
+    Ok((files, hash, bytes))
+}
+
+fn do_source_fetch(url: &str, hash: &str) -> i32 {
+    let (expected, expected_len) = match source_hash(hash) {
+        Ok(hash) => hash,
+        Err(error) => {
+            println!("source: {}", error);
+            return 2;
+        }
+    };
+    let result = source_connect(url).and_then(extract_source);
+    match result {
+        Ok((files, actual, bytes)) => {
+            if actual[..expected_len] != expected[..expected_len] {
+                println!("source: SHA-256 mismatch");
+                return 1;
+            }
+            println!("source: extracted {} files, {} bytes into /src; SHA-256 verified", files, bytes);
+            0
+        }
+        Err(error) => {
+            println!("source: {}", error);
+            1
+        }
+    }
 }
 
 fn do_fetch(url: &str) -> i32 {
@@ -890,6 +1196,14 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             }
             do_fetch(&argv[1])
         }
+        "source" => {
+            if argv.len() == 4 && argv[1] == "fetch" {
+                do_source_fetch(&argv[2], &argv[3])
+            } else {
+                println!("source: usage: source fetch <http-url> <sha256-prefix>");
+                2
+            }
+        }
         "ask" => {
             // The OS's LLM, from the shell: `ask <question>` or `cmd | ask <q>`.
             // Drain any piped stdin (bounded, non-blocking on an idle console),
@@ -1001,9 +1315,12 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             println!("  agent fetch URL     fetch a task, approve it locally, then run it");
             println!("  edit FILE           open the modal text editor (vi-style)");
             println!("  fetch URL           HTTP GET (http:// only)");
+            println!("  source fetch URL HASH  verified streaming source import into /src");
             println!("  usbinfo             dump xHCI port state + enum'd USB devices");
             println!("  usbenum             re-run xHCI port enum (after plugging in a device)");
             println!("  netinfo             network stack + active NIC/e1000e diagnostics");
+            println!("  netlog ...          one-shot: <ip> [port]; stream: start <ip> [port] | stop | status");
+            println!("  paniclog            read the last persistent panic/trial-health snapshot");
             println!("  demos               run the full boot DEMO suite (ESC aborts)");
             println!("  selfdev N           run one demo (48|49|97 any build; 80|83|87|88|93 autocompile)");
             println!("  semos ...           package manager (M43/M44): update | list | fetch <pkg> | install <pkg> | remove <pkg>");
@@ -1147,24 +1464,79 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             if rc == u64::MAX { 1 } else { 0 }
         }
         "netlog" => {
-            // `netlog <ip> [port]` — drain the kernel log ring and UDP-send it
-            // to a LAN listener. On your Mac: `nc -u -l 9000` (UDP, so nothing
-            // to accept; datagrams just print). Default port 9000.
-            if argv.len() < 2 {
-                println!("netlog: usage: netlog <a.b.c.d> [port]   (on the Mac: nc -u -l 9000)");
+            // One-shot drains remain compatible; start/stop/status manage the
+            // background stream. Listener: nc -u -k -l 9000 on the dev machine.
+            match argv.get(1).map(|s| s.as_str()) {
+                Some("start") => {
+                    if argv.len() < 3 || argv.len() > 4 {
+                        println!("netlog: usage: netlog start <a.b.c.d> [port]");
+                        return 2;
+                    }
+                    let target = if argv.len() == 4 {
+                        format!("start {}:{}", argv[2], argv[3])
+                    } else {
+                        format!("start {}", argv[2])
+                    };
+                    let rc = unsafe { syscall2(SYS_NETLOG, target.as_ptr() as u64, target.len() as u64) };
+                    if rc == u64::MAX {
+                        println!("netlog: invalid target");
+                        1
+                    } else {
+                        0
+                    }
+                }
+                Some("stop") | Some("status") if argv.len() == 2 => {
+                    let command = &argv[1];
+                    let _ = unsafe { syscall2(SYS_NETLOG, command.as_ptr() as u64, command.len() as u64) };
+                    0
+                }
+                Some("stop") | Some("status") => {
+                    println!("netlog: usage: netlog stop | netlog status");
+                    2
+                }
+                Some(_) if argv.len() == 2 || argv.len() == 3 => {
+                    let target = if argv.len() == 3 {
+                        format!("{}:{}", argv[1], argv[2])
+                    } else {
+                        argv[1].clone()
+                    };
+                    let sent = unsafe { syscall2(SYS_NETLOG, target.as_ptr() as u64, target.len() as u64) };
+                    if sent == 0 || sent == u64::MAX {
+                        println!("netlog: sent 0 bytes (log empty, stack down, or bad target)");
+                        1
+                    } else {
+                        println!("netlog: sent {} bytes to {}", sent, target);
+                        0
+                    }
+                }
+                _ => {
+                    println!("netlog: usage: netlog <ip> [port] | netlog start <ip> [port] | netlog stop | netlog status");
+                    2
+                }
+            }
+        }
+        "paniclog" => {
+            if argv.len() != 1 {
+                println!("paniclog: usage: paniclog");
                 return 2;
             }
-            let target = if argv.len() >= 3 {
-                format!("{}:{}", argv[1], argv[2])
-            } else {
-                argv[1].clone()
-            };
-            let sent = unsafe { syscall2(SYS_NETLOG, target.as_ptr() as u64, target.len() as u64) };
-            if sent == 0 {
-                println!("netlog: sent 0 bytes (log empty, stack down, or bad target)");
+            let mut out = semos_std::vec![0u8; 70 * 1024];
+            let n = unsafe { syscall2(SYS_PANICLOG, out.as_mut_ptr() as u64, out.len() as u64) };
+            if n == u64::MAX {
+                println!("paniclog: no readable snapshot on the persistence device");
+                1
+            } else if n == u64::MAX - 1 {
+                println!("paniclog: internal read buffer too small");
+                1
+            } else if n == 0 {
+                println!("paniclog: kernel returned an empty read");
                 1
             } else {
-                println!("netlog: sent {} bytes to {}", sent, target);
+                // console_write rejects buffers over 4096 bytes. The snapshot
+                // is sanitized ASCII, so fixed-size chunks cannot split UTF-8.
+                for chunk in out[..n as usize].chunks(4096) {
+                    print!("{}", String::from_utf8_lossy(chunk));
+                }
                 0
             }
         }

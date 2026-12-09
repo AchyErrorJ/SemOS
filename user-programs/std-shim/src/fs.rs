@@ -6,16 +6,16 @@
 //! one-shot cases cargo/rustc use.
 //!
 //! Limitations carried over from the kernel FS:
-//! - FWRITE is full-file overwrite (cursor resets) — append/seek-write
-//!   aren't faithful yet. `write_all` in one call is correct; multiple
-//!   `write` calls clobber. Tracked with the broader FS-cursor work.
-//! - Content cap is MAX_FILE_CONTENT (64 KiB) per file.
+//! - FWRITE is positional and preserves bytes beyond the written range.
+//!   `File::create` / `fs::write` issue TRUNCATE first for whole-file replace;
+//!   append mode is still not faithful.
+//! - Content cap is MAX_FILE_CONTENT (2 MiB) per file.
 
 use core_alloc::string::String;
 use core_alloc::vec::Vec;
 use crate::arch::{
     SYS_OPEN, SYS_CLOSE, SYS_FREAD, SYS_FWRITE, SYS_UNLINK, SYS_MKDIR,
-    SYS_RENAME, SYS_STATX,
+    SYS_RENAME, SYS_STATX, SYS_TRUNCATE, SYS_SYSROOT_INFO,
     syscall1, syscall2, syscall3, syscall4,
 };
 use crate::io::{self, Read, Write};
@@ -98,7 +98,15 @@ impl OpenOptions {
             flags |= open_flags::CREATE;
         }
         match open_raw(path, flags) {
-            Some(fd) => Ok(File { fd }),
+            Some(fd) => {
+                if self.truncate
+                    && unsafe { syscall2(SYS_TRUNCATE, path.as_ptr() as u64, path.len() as u64) } == u64::MAX
+                {
+                    close_raw(fd);
+                    return Err(io::Error::other());
+                }
+                Ok(File { fd })
+            }
             None => Err(io::Error::other()),
         }
     }
@@ -166,23 +174,50 @@ pub fn read_link<P: AsRef<crate::path::Path>>(path: P) -> io::Result<crate::path
     Ok(crate::path::PathBuf::from(path.as_ref().as_str()))
 }
 
-/// `std::fs::read_dir` stub. SemOS lacks a Phase-14 directory
-/// iteration syscall; returns an empty iterator. The rustc front-end's
-/// sysroot probing never runs on the SemOS target in the v1 cut.
-pub fn read_dir<P: AsRef<crate::path::Path>>(_path: P) -> io::Result<ReadDir> {
-    Ok(ReadDir { _priv: () })
+/// Enumerate the read-only sysroot blob; other directories remain empty until
+/// the general filesystem grows directory iteration.
+pub fn read_dir<P: AsRef<crate::path::Path>>(path: P) -> io::Result<ReadDir> {
+    let mut entries = Vec::new();
+    if path.as_ref().as_str().trim_end_matches('/') == "/sysroot" {
+        let mut idx = 0u64;
+        loop {
+            let mut name = [0u8; 128];
+            let len = unsafe {
+                syscall3(SYS_SYSROOT_INFO, idx, name.as_mut_ptr() as u64, name.len() as u64)
+            };
+            if len == u64::MAX {
+                break;
+            }
+            let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            if let Ok(name) = core::str::from_utf8(&name[..name_len]) {
+                let mut full_path = String::from("/sysroot/");
+                full_path.push_str(name);
+                entries.push(DirEntry {
+                    path: crate::path::PathBuf::from(full_path),
+                    file_name: String::from(name),
+                });
+            }
+            idx += 1;
+        }
+    }
+    Ok(ReadDir { entries: entries.into_iter() })
 }
 
-pub struct ReadDir { _priv: () }
+pub struct ReadDir {
+    entries: core_alloc::vec::IntoIter<DirEntry>,
+}
 impl Iterator for ReadDir {
     type Item = io::Result<DirEntry>;
-    fn next(&mut self) -> Option<Self::Item> { None }
+    fn next(&mut self) -> Option<Self::Item> { self.entries.next().map(Ok) }
 }
 
-pub struct DirEntry { _priv: () }
+pub struct DirEntry {
+    path: crate::path::PathBuf,
+    file_name: String,
+}
 impl DirEntry {
-    pub fn path(&self) -> crate::path::PathBuf { crate::path::PathBuf::from("") }
-    pub fn file_name(&self) -> crate::ffi::OsString { String::new() }
+    pub fn path(&self) -> crate::path::PathBuf { self.path.clone() }
+    pub fn file_name(&self) -> crate::ffi::OsString { self.file_name.clone() }
 }
 
 /// Read an entire file into a byte vector.

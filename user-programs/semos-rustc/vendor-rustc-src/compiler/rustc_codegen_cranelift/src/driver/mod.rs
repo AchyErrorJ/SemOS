@@ -19,6 +19,8 @@ pub(crate) mod aot;
 // returns an empty OngoingCodegen; iter 4+ wires real codegen.
 #[cfg(target_os = "none")]
 pub(crate) mod aot_semos;
+#[cfg(target_os = "none")]
+pub(crate) mod aot_semos_link;
 #[cfg(feature = "jit")]
 pub(crate) mod jit;
 

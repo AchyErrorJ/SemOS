@@ -1,0 +1,11 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -201,6 +201,9 @@
+ #![feature(intra_doc_pointers)]
+ 
++#[macro_use]
++extern crate core;
++
+ // Module with internal macros used by other modules (needs to be included before other modules).
+ #[macro_use]
+ mod macros;

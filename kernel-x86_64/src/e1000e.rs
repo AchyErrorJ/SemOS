@@ -205,7 +205,7 @@ mod desc {
 // Ring sizing
 // ============================================================================
 
-const RING_SIZE: usize = 16;
+const RING_SIZE: usize = 64;
 const RX_BUFFER_SIZE: usize = 2048;
 const TX_BUFFER_SIZE: usize = 2048;
 
@@ -490,7 +490,7 @@ fn init_rings() -> bool {
         };
         wr32(reg::RDBAL, RX_RING_PHYS as u32);
         wr32(reg::RDBAH, (RX_RING_PHYS >> 32) as u32);
-        wr32(reg::RDLEN, (core::mem::size_of::<RxDescRing>()) as u32);
+        wr32(reg::RDLEN, (core::mem::size_of::<RxDesc>() * RING_SIZE) as u32);
         wr32(reg::RDH, 0);
         wr32(reg::RDT, 0);
 
@@ -502,7 +502,7 @@ fn init_rings() -> bool {
         };
         wr32(reg::TDBAL, TX_RING_PHYS as u32);
         wr32(reg::TDBAH, (TX_RING_PHYS >> 32) as u32);
-        wr32(reg::TDLEN, (core::mem::size_of::<TxDescRing>()) as u32);
+        wr32(reg::TDLEN, (core::mem::size_of::<TxDesc>() * RING_SIZE) as u32);
         wr32(reg::TDH, 0);
         wr32(reg::TDT, 0);
 
@@ -713,6 +713,7 @@ pub fn recv_frame(out: &mut [u8]) -> DriverResult<usize> {
             return Err(DriverError::WouldBlock);
         }
 
+        fence(Ordering::Acquire);
         let len = desc.len as usize;
         let copy_len = len.min(out.len());
         LAST_RX_LEN.store(len as u64, Ordering::Relaxed);
@@ -727,15 +728,16 @@ pub fn recv_frame(out: &mut [u8]) -> DriverResult<usize> {
         let buf_base = src.add(RX_CLEAN * RX_BUFFER_SIZE);
         core::ptr::copy_nonoverlapping(buf_base, out.as_mut_ptr(), copy_len);
 
-        // Reclaim descriptor: clear status and advance clean pointer.
+        // Restore the full buffer capacity before returning the descriptor to
+        // hardware; RX len is overwritten with the received packet length.
+        desc.len = RX_BUFFER_SIZE as u16;
+        desc.errors = 0;
         desc.status = 0;
         RX_CLEAN = (RX_CLEAN + 1) % RING_SIZE;
 
-        // Recycle descriptor: advance free pointer and update RDT.
         RX_FREE = (RX_FREE + 1) % RING_SIZE;
-        wr32(reg::RDT, RX_FREE as u32);
-
         fence(Ordering::Release);
+        wr32(reg::RDT, RX_FREE as u32);
 
         RX_OK.fetch_add(1, Ordering::Relaxed);
         RX_BYTES.fetch_add(copy_len as u64, Ordering::Relaxed);
@@ -835,6 +837,7 @@ pub fn print_diagnostics() -> bool {
         let tarc1 = rd32(reg::TARC1);
         let rdh = rd32(reg::RDH);
         let rdt = rd32(reg::RDT);
+        let rdlen = rd32(reg::RDLEN);
         let tdh = rd32(reg::TDH);
         let tdt = rd32(reg::TDT);
         let tdbal = rd32(reg::TDBAL);
@@ -883,8 +886,12 @@ pub fn print_diagnostics() -> bool {
         );
         crate::println!("  TARC0=0x{:08X} TARC1=0x{:08X}", tarc0, tarc1);
         crate::println!(
-            "  RX hw head={} tail={} sw clean={} free={} DD={}/{} ring_phys=0x{:016X}",
-            rdh, rdt, RX_CLEAN, RX_FREE, rx_done, RING_SIZE, RX_RING_PHYS
+            "  RX hw head={} tail={} len={} sw clean={} free={} DD={}/{} ring_phys=0x{:016X}",
+            rdh, rdt, rdlen, RX_CLEAN, RX_FREE, rx_done, RING_SIZE, RX_RING_PHYS
+        );
+        crate::println!(
+            "  RX desc[0] addr=0x{:016X} len={} status=0x{:02X} errors=0x{:02X}",
+            RX_RING.0[0].addr, RX_RING.0[0].len, RX_RING.0[0].status, RX_RING.0[0].errors
         );
         crate::println!(
             "  TX hw head={} tail={} sw submit={} reclaim={} DD={}/{} ring_phys=0x{:016X}",

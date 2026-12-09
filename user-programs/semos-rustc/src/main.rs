@@ -307,6 +307,8 @@ semos_std::main!(fn main() {
         println!("[sysroot] no disk sysroot staged — compile will hit the core wall");
     }
     args.extend(externs);
+    args.push(String::from("-L"));
+    args.push(String::from("dependency=/sysroot"));
 
     let mut cb = SemosCallbacks;
     rustc_driver_impl::run_compiler(&args, &mut cb);

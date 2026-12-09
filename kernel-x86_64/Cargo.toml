@@ -36,6 +36,18 @@ agent47-test = ["autocompile"]
 # `agent-fetch-test`: fetch a harmless `exit` prompt over HTTP, approve it,
 # hand it to the agent TUI, and verify control returns to sem-sh.
 agent-fetch-test = ["net-extra"]
+# `source-test`: verified HTTP tar import and native Git commit over e1000e.
+source-test = ["net-extra"]
+# `rlib-test`: compile and consume an on-box Rust library from imported source.
+rlib-test = ["autocompile", "net-extra"]
+# `git-test`: SemOS-native loose-object history, deferred/catch-up push, and
+# SemFS reboot persistence. The host runs real git fsck/log on the mirror.
+git-test = []
+# `shell-edit-test`: cursor movement, mid-line edit, and history redraw smoke.
+shell-edit-test = []
+# `alloc-test`: on-box rustc compiles and runs a Vec/Box smoke against the
+# disk sysroot's liballoc, proving metadata, linking, mmap, and process startup.
+alloc-test = ["autocompile"]
 # `greet93-test`: headless DEMO 93 headline demo for QEMU runs — a feeder
 # task types `greet` (unknown command) then `selfdev 93` on boot 1, and on
 # boot 2 verifies the agent-installed command survived a hard kill via the
@@ -61,6 +73,9 @@ production-health-test = ["autocompile"]
 # `rebuild-sabotage`: candidate build whose health gate deliberately fails
 # (DEMO 95 auto-revert proof). Build with SEMOS_BUILD_TAG=REBUILD-SAB.
 rebuild-sabotage = ["rebuild-test"]
+# `rebuild-panic-test`: QEMU-only postmortem fixture. A trial panics on purpose;
+# after chainstub fallback the feeder runs `paniclog` on the known-good kernel.
+rebuild-panic-test = ["rebuild-test"]
 # `rng-health`: DEMO 100 driver forge — the trial health gate also demands
 # the entropy proof from the agent-written virtio-rng driver.
 rng-health = ["rebuild-test"]

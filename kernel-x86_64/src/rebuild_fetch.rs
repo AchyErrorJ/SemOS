@@ -2,14 +2,20 @@
 
 use kernel_core::drivers::BlockDevice;
 use kernel_core::net::tcp::TcpStream;
-use semos_srbl::{Sha256, DROP_ZONE_LBA, SECTOR, SLOT_CAPACITY_SECTORS};
+use semos_srbl::{
+    Sha256, DROP_ZONE_CAPACITY_BYTES, DROP_ZONE_LBA, SECTOR, SLOT_CAPACITY_SECTORS,
+};
 
 const SRBI_MAGIC: &[u8; 4] = b"SRBI";
 const HEADER_CAP: usize = 16 * 1024;
 const IO_CHUNK: usize = 8192;
 const IDLE_TIMEOUT_TICKS: u64 = 30 * 62;
 const CONNECT_TIMEOUT_TICKS: u64 = 10 * 62;
-const MAX_IMAGE_LEN: u64 = SLOT_CAPACITY_SECTORS * SECTOR as u64 - SECTOR as u64;
+const MAX_IMAGE_LEN: u64 = if (SLOT_CAPACITY_SECTORS * SECTOR as u64) < DROP_ZONE_CAPACITY_BYTES {
+    SLOT_CAPACITY_SECTORS * SECTOR as u64
+} else {
+    DROP_ZONE_CAPACITY_BYTES
+};
 
 pub fn fetch(disk: &'static dyn BlockDevice, spec: &str) -> Result<(), &'static str> {
     crate::keyboard::clear_abort();

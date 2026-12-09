@@ -132,9 +132,19 @@ P-3 hash-bound vouch, auto-revert as the default failure direction, DEMO 94/95/9
 QEMU plan. M22a = the machinery (harness plays the loader); M22b = the chainloader
 that makes the boot switch physical.
 
-### M22a — Self-host the full kernel build on-device `[  ]`
+### M22a — Self-host the full kernel build on-device `[~]`
+- [x] on-device rustc compiles and runs a `no_std` binary using `alloc`: the QEMU
+  `Vec`/`Box` smoke allocates, prints `alloc smoke: PASS`, and exits successfully.
+  The native static linker selected 32 objects from the root crate and disk
+  sysroot, producing a 695280-byte ELF; `tools/run-alloc-qemu.sh` reports PASS.
+- [x] sysroot static linking works for real Rust programs: dependency search and
+  enumeration, selective ar-member extraction, cross-object symbols/relocations,
+  allocator shims, and host-identical SipHash-1-3-128 symbol hashing.
 - [ ] on-device rustc compiles `kernel-core` to a `.rlib` on the machine
 - [ ] full kernel image rebuilt on-device from its own source tree
+- [x] deterministic host builds: two independent clean target directories produce
+  byte-identical ELF and normalized GPT image hashes; clean builds took 51 and
+  52 seconds. The normalized image boots to the SemOS shell.
 - [ ] rebuilt image byte-reproducible vs the host-built one (or diff understood)
 
 ### M22b — A/B boot slots + watchdog rollback — MACHINERY DONE 2026-09-08 (QEMU)
@@ -158,6 +168,22 @@ A self-rebuilt kernel is the ultimate "tool the agent made" — same deny-by-def
 - [ ] agent-built kernel boots only provisionally (one-shot / B slot)
 - [ ] promotion to default requires an explicit human vouch (review the diff)
 - [ ] the agent has NO path to self-promote (mirrors `SYS_VOUCH`'s console-only authority)
+
+### M22e — Postmortem + on-box provenance `[~]`
+- [x] P15 DEV-A51/A52 (2026-12-06): continuous UDP netlog from boot, nonblocking
+  panic-time flush, bounded PANICLOG snapshots, expanded production health
+  (disk R/W + spawn + syscalls + netlog + snapshot), automatic panic fallback,
+  and tier-0 `paniclog` recovery on the promoted A51 kernel.
+- [x] `sem-git`/`sem-git-core`: SHA-1 + zlib-compatible loose blob/tree/commit
+  objects, recursive snapshots, one-parent history, durable outgoing queue,
+  batched fast-forward-only push. QEMU two-boot PASS: offline commit queues,
+  second commit pushes six objects in 1032 ms, history and `outgoing 0` persist;
+  host `git fsck` and `git log` are clean. `tools/run-git-qemu.sh` is the harness.
+- [x] P15 native commit/push and bare-mirror verification: commit `2ac06784`,
+  three objects in 354 ms, `outgoing 0`, clean host `git fsck`, expected file
+  contents visible through real `git log`/`cat-file`.
+- [ ] Diverse double-compiling: scheduled Linux rebuild of the same commit,
+  compared with the deterministic on-box image hash (depends on M22a).
 
 **Why this is the capstone:** after M22 the loop closes — live userland extension
 (done) + safe, stateful, human-gated kernel rebuild = the agent-native

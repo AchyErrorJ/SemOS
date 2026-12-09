@@ -374,6 +374,21 @@ impl Platform for X86Platform {
         crate::netlog::run(target_ptr, target_len)
     }
 
+    fn read_panic_log(&self, out_ptr: u64, out_len: u64) -> u64 {
+        let Some(record) = crate::panic_dump::read_last() else {
+            return u64::MAX;
+        };
+        crate::println!("[paniclog] recovered {} bytes from persistent snapshot", record.len());
+        if record.len() as u64 > out_len {
+            return u64::MAX - 1;
+        }
+        if unsafe { kernel_core::syscall::write_to_caller(out_ptr, &record) } {
+            record.len() as u64
+        } else {
+            u64::MAX
+        }
+    }
+
     fn run_paired_list(&self) -> u64 {
         crate::pairing_host::run_paired_list()
     }

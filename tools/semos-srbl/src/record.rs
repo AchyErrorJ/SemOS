@@ -49,8 +49,18 @@ pub const SLOT_A_BASE: u64 = 262144;
 pub const SLOT_B_BASE: u64 = 524288;
 /// One slot's capacity in sectors (128 MiB).
 pub const SLOT_CAPACITY_SECTORS: u64 = 262144;
-/// Drop zone base: [4B "SRBI"][u64 len][16B tag][payload].
+/// Drop zone base: [4B "SRBI"][4B pad][u64 len][16B tag][payload].
 pub const DROP_ZONE_LBA: u64 = 786432;
+/// Reserved panic/trial-health snapshot length at the persistence-region end.
+pub const PANIC_DUMP_SECTORS: u64 = 130;
+/// Legacy raw SemOS media size. GPT regions may be larger, but retain this
+/// conservative drop-zone bound so both layouts accept the same candidates.
+pub const LEGACY_REGION_SECTORS: u64 = 1_048_576;
+/// Exclusive drop-zone end; the following sectors are never candidate data.
+pub const DROP_ZONE_END_LBA: u64 = LEGACY_REGION_SECTORS - PANIC_DUMP_SECTORS;
+/// Maximum payload between the drop-zone header and the panic reserve.
+pub const DROP_ZONE_CAPACITY_BYTES: u64 =
+    (DROP_ZONE_END_LBA - DROP_ZONE_LBA - 1) * SECTOR as u64;
 /// SemFS journal log cap (sectors) — must stay below the drop zone.
 pub const JOURNAL_LOG_CAP: u64 = 32768;
 
@@ -343,6 +353,16 @@ mod tests {
         let mut too_long = sample();
         too_long.other_image_len = SLOT_CAPACITY_SECTORS * SECTOR as u64 + 1;
         assert_eq!(SlotRecord::decode(&too_long.encode()), None);
+    }
+
+    #[test]
+    fn drop_zone_never_overlaps_panic_snapshot() {
+        assert_eq!(LEGACY_REGION_SECTORS, 1_048_576);
+        assert_eq!(PANIC_DUMP_SECTORS, 130);
+        assert_eq!(DROP_ZONE_END_LBA, 1_048_446);
+        assert!(DROP_ZONE_LBA < DROP_ZONE_END_LBA);
+        assert!(DROP_ZONE_CAPACITY_BYTES < SLOT_CAPACITY_SECTORS * SECTOR as u64);
+        assert_eq!(DROP_ZONE_CAPACITY_BYTES % SECTOR as u64, 0);
     }
 
     #[test]

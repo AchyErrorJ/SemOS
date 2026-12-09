@@ -151,8 +151,13 @@ pub trait Platform: Send + Sync + 'static {
 
     /// SYS_NETLOG: drain the kernel log ring and UDP-send it to the LAN target
     /// at `(target_ptr, target_len)` — "a.b.c.d" or "a.b.c.d:port" (port
-    /// defaults to 9000). Returns the number of bytes sent. Default: no-op.
+    /// defaults to 9000). Also accepts stream controls from sem-sh. Default: no-op.
     fn run_netlog(&self, _target_ptr: u64, _target_len: u64) -> u64 { 0 }
+
+    /// SYS_PANICLOG: copy the sanitized persistent panic/health snapshot into
+    /// a caller buffer. Read-only and intentionally available at every tier.
+    /// Returns bytes copied, MAX-1 if the buffer is too small, MAX if absent.
+    fn read_panic_log(&self, _out_ptr: u64, _out_len: u64) -> u64 { u64::MAX }
 
     /// SYS_FBINFO: print the current GOP framebuffer geometry/pixel format and
     /// (where known) how it compares to the internal panel's native mode, to

@@ -21,6 +21,9 @@ set -euo pipefail
 #   USER_PROGRAMS="a b c"    override the rebuilt user-program set
 #   FEATURES="autocompile"   optional kernel --features (e.g. autocompile for
 #                            selfdev demos / semos install, ~88 MB bigger)
+#   SEMOS_NETLOG_TARGET=ip[:port]  continuous UDP kernel log from boot
+#   SEMOS_BUILD_TAG=...      candidate tag (default: git hash + dirty state)
+#   SEMOS_BUILD_DATE=...     banner override (default: reproducible)
 #   KIMI_API_KEY=sk-...      optional, baked in so `ask`/`agent` reach the LLM
 #   KIMI_BASE_URL=...        optional, default https://api.kimi.com/coding
 #   KIMI_MODEL=...           optional, default k3.1-pro-highspeed
@@ -40,7 +43,7 @@ KERNEL_ELF="$REPO_ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic
 # plain kernel toolchain. The special trees (compiler/, cg-clif-hello, semos-cc,
 # semos-rustc) are NOT rebuilt here — they are expensive / prebuilt, and the
 # kernel link will fail loudly if their artifacts are missing.
-DEFAULT_PROGRAMS="hello hello-std sem-demo sem-sh net-demo std-demo thread-demo vec-demo spawn-demo exfil-demo sync-demo ptr-guard-test fb-demo snake flipdemo"
+DEFAULT_PROGRAMS="hello hello-std sem-demo sem-sh sem-git net-demo std-demo thread-demo vec-demo spawn-demo exfil-demo sync-demo ptr-guard-test fb-demo snake flipdemo"
 PROGRAMS="${USER_PROGRAMS:-$DEFAULT_PROGRAMS}"
 
 DO_BUILD=1

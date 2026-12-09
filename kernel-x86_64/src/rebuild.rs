@@ -39,10 +39,11 @@
 //!                       regions above are never journal traffic)
 //!   LBA 262144..524288  slot A image region (128 MiB)
 //!   LBA 524288..786432  slot B image region (128 MiB)
-//!   LBA 786432..1048576 drop zone: [4B "SRBI"][4B pad][u64 len][16B tag]
-//!                       (LAST 128 MiB — a drop zone between journal and
-//!                       slots once overran into slot A and corrupted a
-//!                       staged image; keep the three big regions disjoint)
+//!   LBA 786432..1048446 drop zone: [4B "SRBI"][4B pad][u64 len][16B tag]
+//!                       (a drop zone between journal and slots once overran
+//!                       into slot A; keep the big regions disjoint)
+//!   final 130 sectors   PANICLOG snapshot (legacy raw media: 1048446..1048576;
+//!                       GPT SEMOS_STATE: relative to the partition end)
 //! ```
 
 // Re-exported for main.rs / the rebuild-test feeder's existing vocabulary.
@@ -50,7 +51,8 @@ pub use semos_srbl::JOURNAL_LOG_CAP;
 use semos_srbl::{
     decide, pick_record, slot_base, state_name, BootSource, RegionRead, Sha256, SlotRecord,
     STATE_EMPTY, STATE_HEALTHY, STATE_PROMOTED, STATE_REVERTED, STATE_STAGED, STATE_TRIAL,
-    DROP_ZONE_LBA, SECTOR, SLOT_CAPACITY_SECTORS, SLOT_RECORD_LBA_A, SLOT_RECORD_LBA_B,
+    DROP_ZONE_CAPACITY_BYTES, DROP_ZONE_LBA, SECTOR, SLOT_CAPACITY_SECTORS,
+    SLOT_RECORD_LBA_A, SLOT_RECORD_LBA_B,
 };
 
 // M22a log/feeder vocabulary — the same bytes, the established names.
@@ -303,10 +305,14 @@ fn do_stage(kernel_only: bool) -> u64 {
     let len = u64::from_le_bytes(head[8..16].try_into().unwrap());
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&head[16..32]);
-    if len == 0 || len > SLOT_CAPACITY_SECTORS * SECTOR as u64 {
+    let slot_capacity = SLOT_CAPACITY_SECTORS * SECTOR as u64;
+    let drop_capacity = DROP_ZONE_CAPACITY_BYTES;
+    let capacity = core::cmp::min(slot_capacity, drop_capacity);
+    if len == 0 || len > capacity {
         crate::println!(
-            "rebuild: stage: candidate {} bytes exceeds slot capacity — refused before sector 1",
-            len
+            "rebuild: stage: candidate {} bytes exceeds bounded drop-zone capacity {} — refused before sector 1",
+            len,
+            capacity
         );
         return u64::MAX;
     }

@@ -5,10 +5,11 @@
 # Layout (must match kernel-x86_64/src/rebuild.rs):
 #   LBA 8190/8191       SRBL slot record (written by the guest)
 #   LBA 8192..40960     SemFS journal (bounded)
-#   LBA 786432..1048576 drop zone (last 128 MiB): [4B "SRBI"][4B pad]
+#   LBA 786432..1048446 drop zone: [4B "SRBI"][4B pad]
 #                       [u64 len @ byte 8][16B tag @ byte 16]; payload at
 #                       the next sector. Never place it between journal
 #                       and slots — an overrun once corrupted slot A.
+#   LBA 1048446..1048576 reserved PANICLOG snapshot (130 sectors)
 #   LBA 262144/524288   slot A / slot B image regions (128 MiB each)
 #
 # Usage:
@@ -22,7 +23,10 @@ SECTOR = 512
 DISK_SECTORS = 1048576  # 512 MiB
 DROP_ZONE_LBA = 786432
 DROP_ZONE_PAYLOAD = DROP_ZONE_LBA + 1
+PANIC_DUMP_SECTORS = 130
+DROP_ZONE_END = DISK_SECTORS - PANIC_DUMP_SECTORS
 SLOT_CAPACITY = 262144 * SECTOR
+DROP_CAPACITY = (DROP_ZONE_END - DROP_ZONE_PAYLOAD) * SECTOR
 
 
 def main():
@@ -38,8 +42,8 @@ def main():
     if len(sys.argv) == 4:
         img, tag = sys.argv[2], sys.argv[3]
         payload = open(img, "rb").read()
-        if len(payload) > SLOT_CAPACITY:
-            print("candidate exceeds slot capacity", file=sys.stderr)
+        if len(payload) > min(SLOT_CAPACITY, DROP_CAPACITY):
+            print("candidate exceeds slot/drop-zone capacity", file=sys.stderr)
             return 1
         tag16 = tag.encode()[:16].ljust(16, b"\0")
         blob = b"SRBI" + b"\0" * 4 + struct.pack("<Q", len(payload)) + tag16

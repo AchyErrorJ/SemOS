@@ -58,10 +58,10 @@ use crate::semantic::suid::SUID;
 // Constants
 // ============================================================================
 
-/// Maximum length of a single path component (one segment between
-/// slashes). Chosen to fit comfortably into a few directory entries
-/// per 256-byte inline content block.
-pub const MAX_COMPONENT_LEN: usize = 31;
+/// Maximum length of a single path component (one segment between slashes).
+/// Git loose objects need 38 characters after their two-character fanout
+/// directory; 63 leaves room for ordinary source filenames too.
+pub const MAX_COMPONENT_LEN: usize = 63;
 
 /// Maximum total path length we'll parse. Generous enough for nested
 /// project trees; small enough to keep stack frames bounded.

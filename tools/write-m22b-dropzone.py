@@ -10,6 +10,7 @@ SECTOR = 512
 DROP_ZONE_LBA = 786432
 REGISTRY_LBA = 16
 SLOT_CAPACITY = 262144 * SECTOR
+DROP_ZONE_CAPACITY = (1048446 - DROP_ZONE_LBA - 1) * SECTOR
 
 
 def main():
@@ -24,8 +25,8 @@ def main():
     payload = open(args.candidate, "rb").read()
     if not payload.startswith(b"\x7fELF"):
         raise SystemExit("candidate is not an ELF")
-    if not payload or len(payload) > SLOT_CAPACITY:
-        raise SystemExit("candidate exceeds the 128 MiB slot capacity")
+    if not payload or len(payload) > min(SLOT_CAPACITY, DROP_ZONE_CAPACITY):
+        raise SystemExit("candidate exceeds the slot/drop-zone capacity")
     tag = args.tag.encode()[:16].ljust(16, b"\0")
     mode = os.stat(args.device).st_mode
     if not stat.S_ISBLK(mode):

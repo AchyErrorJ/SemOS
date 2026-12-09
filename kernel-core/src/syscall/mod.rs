@@ -269,6 +269,12 @@ pub mod numbers {
     /// the M22a branch; renumbered at the merge.)
     pub const SYS_LOGFILE: u64 = 144;
 
+    /// SYS_PANICLOG: read the persistent panic/health snapshot into a caller
+    /// buffer as sanitized UTF-8. This is deliberately ungated: after fallback
+    /// the tier-0 agent must be able to diagnose why the trial kernel died.
+    /// Returns bytes copied, MAX-1 for a short buffer, MAX when unavailable.
+    pub const SYS_PANICLOG: u64 = 146;
+
     /// Returned by SYS_TCP_READ / SYS_TCP_WRITE when the socket isn't ready
     /// yet (no data / tx full). Distinct from 0 (EOF on read) and u64::MAX
     /// (hard error). The shim retries after yielding.
@@ -545,6 +551,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
             }
             crate::platform::get().log_flush()
         }
+        SYS_PANICLOG => crate::platform::get().read_panic_log(arg0, arg1),
 
         // User identity & isolation (80-89)
         SYS_GETUID        => handle_getuid(),
@@ -647,7 +654,12 @@ unsafe fn read_caller_str(ptr: u64, len: u64) -> Option<&'static str> {
 /// Write bytes to the caller's address space. For Ring-3 callers the range
 /// is validated first, so a user task can never write kernel memory through
 /// a syscall output buffer. Returns false if the pointer is invalid.
-unsafe fn write_to_caller(ptr: u64, data: &[u8]) -> bool {
+/// Platform implementations use the same checked copy for diagnostic buffers.
+///
+/// # Safety
+/// The caller must provide a writable range of at least `data.len()` bytes;
+/// Ring-3 ranges are additionally presence-checked by `validate_user_ptr`.
+pub unsafe fn write_to_caller(ptr: u64, data: &[u8]) -> bool {
     if caller_needs_validation() && !validate_user_ptr(ptr, data.len() as u64) {
         return false;
     }
@@ -1318,8 +1330,18 @@ fn handle_open_path(path: &str, flags: u64) -> u64 {
             };
             match Namespace::create_file(path, tier, &[]) {
                 Ok(s) => s,
-                Err(_) => {
-                    crate::platform::log("[open] create_file failed: ");
+                Err(e) => {
+                    crate::platform::log("[open] create_file failed (");
+                    crate::platform::log(match e {
+                        FsError::ContentTooLarge => "ContentTooLarge/heap",
+                        FsError::RegistryFull => "RegistryFull",
+                        FsError::DirectoryFull => "DirectoryFull",
+                        FsError::IoError => "IoError",
+                        FsError::AlreadyExists => "AlreadyExists",
+                        FsError::NotFound => "NotFound",
+                        _ => "other",
+                    });
+                    crate::platform::log("): ");
                     crate::platform::log(path);
                     crate::platform::log("\n");
                     return u64::MAX;
@@ -1596,7 +1618,7 @@ fn handle_fwrite(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
                 crate::platform::log("[audit] DENY install-location overwrite by non-console ring-3 task (fd)\n");
                 return u64::MAX;
             }
-            // task #44: accept up to MAX_FILE_CONTENT (64 KiB); ≤256 B stays
+            // task #44: accept up to MAX_FILE_CONTENT (2 MiB); ≤256 B stays
             // inline, larger routes through heap-Allocated via from_bytes.
             let len = buf_len as usize;
             if len > crate::semantic::object::MAX_FILE_CONTENT { return u64::MAX; }
@@ -1739,6 +1761,7 @@ fn handle_stat(path_ptr: u64, path_len: u64) -> u64 {
 
 /// SYS_MKDIR(path_ptr, path_len) → 0 on success, u64::MAX on error.
 fn handle_mkdir(path_ptr: u64, path_len: u64) -> u64 {
+    use crate::fs::paths::FsError;
     let path = match unsafe { read_caller_str(path_ptr, path_len) } {
         Some(s) => s,
         None => return u64::MAX,
@@ -1746,7 +1769,22 @@ fn handle_mkdir(path_ptr: u64, path_len: u64) -> u64 {
     if !ring3_install_mutation_allowed(path) { return u64::MAX; }
     match crate::fs::paths::Namespace::mkdir(path) {
         Ok(_) => 0,
-        Err(_) => u64::MAX,
+        Err(e) => {
+            crate::platform::log("[mkdir] failed (");
+            crate::platform::log(match e {
+                FsError::ContentTooLarge => "ContentTooLarge/heap",
+                FsError::RegistryFull => "RegistryFull",
+                FsError::DirectoryFull => "DirectoryFull",
+                FsError::IoError => "IoError",
+                FsError::AlreadyExists => "AlreadyExists",
+                FsError::NotFound => "NotFound",
+                _ => "other",
+            });
+            crate::platform::log("): ");
+            crate::platform::log(path);
+            crate::platform::log("\n");
+            u64::MAX
+        }
     }
 }
 
@@ -4339,6 +4377,7 @@ mod tests {
         (143, "SYS_REBUILD"),
         (144, "SYS_LOGFILE"),
         (145, "SYS_HUB"),
+        (146, "SYS_PANICLOG"),
         ];
         for i in 1..table.len() {
             assert_ne!(

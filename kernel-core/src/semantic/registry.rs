@@ -92,13 +92,17 @@ impl ObjectRegistry {
 
         // Check if already exists
         if self.get(&suid).is_some() {
+            crate::platform::log("[registry] duplicate SUID rejected\n");
             return false;
         }
 
         // Allocate entry
         let idx = match self.alloc_entry() {
             Some(i) => i,
-            None => return false, // Registry full
+            None => {
+                crate::platform::log("[registry] capacity exhausted\n");
+                return false;
+            }
         };
 
         let bucket_idx = Self::hash(&suid);
@@ -108,6 +112,7 @@ impl ObjectRegistry {
         // visible are the same event. No-op until the journal is mounted
         // (and during mount replay).
         if !super::journal::on_insert(&object) {
+            crate::platform::log("[registry] journal append failed\n");
             return false;
         }
 

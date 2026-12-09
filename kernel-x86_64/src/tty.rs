@@ -403,30 +403,20 @@ impl LineState {
         self.cursor = len;
     }
 
-    /// Erase whatever pend chars are currently visible on screen, then
-    /// load the next history entry and echo it. Called from the up/down
-    /// arrow handlers in `input_push_locked`. Without this the buffer
-    /// updates silently and the visible line doesn't match what would
-    /// be committed on Enter — confusing for the user.
-    ///
-    /// Repaint strategy (no prompt-knowledge required): move the
-    /// physical cursor to end-of-line via ANSI `\x1b[C`, BS+space+BS
-    /// each old char back to the prompt boundary, then print the new
-    /// pend chars. Works for grow/shrink without leaving residue.
-    fn redraw_on_history_change(&mut self) {
+    /// Repaint the edited line and place the physical cursor at `cursor`.
+    /// The old line may have a different length and the cursor may be in the
+    /// middle, so first move to its end, erase it, then draw the new line.
+    fn repaint(&self, old_cursor: usize, old_len: usize) {
         let fb_echo = !SUPPRESS_TTY_FB_ECHO.load(core::sync::atomic::Ordering::Relaxed);
-        // Move cursor to end of currently-displayed line.
-        let right = self.pend_n.saturating_sub(self.cursor);
-        for _ in 0..right {
+        for _ in 0..old_len.saturating_sub(old_cursor) {
             crate::serial::Serial::put_char('\x1b');
             crate::serial::Serial::put_char('[');
             crate::serial::Serial::put_char('C');
             if fb_echo {
-                crate::framebuffer::write_str("\x1b[C");
+                crate::framebuffer::cursor_right();
             }
         }
-        // Erase every visible pend char (right-to-left).
-        for _ in 0..self.pend_n {
+        for _ in 0..old_len {
             crate::serial::Serial::put_char('\u{8}');
             crate::serial::Serial::put_char(' ');
             crate::serial::Serial::put_char('\u{8}');
@@ -434,12 +424,7 @@ impl LineState {
                 crate::framebuffer::write_str("\u{8} \u{8}");
             }
         }
-        // Swap in the new history entry.
-        self.load_from_history();
-        // Echo the new pend (printable ASCII only — history can't
-        // contain control chars by construction).
-        for i in 0..self.pend_n {
-            let c = self.pend[i];
+        for &c in &self.pend[..self.pend_n] {
             if matches!(c, 0x20..=0x7E) {
                 crate::serial::Serial::put_char(c as char);
                 if fb_echo {
@@ -450,6 +435,21 @@ impl LineState {
                 }
             }
         }
+        for _ in 0..self.pend_n.saturating_sub(self.cursor) {
+            crate::serial::Serial::put_char('\x1b');
+            crate::serial::Serial::put_char('[');
+            crate::serial::Serial::put_char('D');
+            if fb_echo {
+                crate::framebuffer::cursor_left();
+            }
+        }
+    }
+
+    fn redraw_on_history_change(&mut self) {
+        let old_cursor = self.cursor;
+        let old_len = self.pend_n;
+        self.load_from_history();
+        self.repaint(old_cursor, old_len);
     }
 
     /// Store the just-committed line into history (drops the oldest when full).
@@ -540,12 +540,16 @@ fn input_push_locked(b: u8) {
                 }
                 b'C' => {
                     if s.cursor < s.pend_n {
+                        let old = s.cursor;
                         s.cursor += 1;
+                        s.repaint(old, s.pend_n);
                     }
                 }
                 b'D' => {
                     if s.cursor > 0 {
+                        let old = s.cursor;
                         s.cursor -= 1;
+                        s.repaint(old, s.pend_n);
                     }
                 }
                 _ => {}
@@ -575,30 +579,38 @@ fn input_push_locked(b: u8) {
         }
         0x08 | 0x7F => {
             if s.cursor > 0 {
+                let old_cursor = s.cursor;
+                let old_len = s.pend_n;
+                let was_end = old_cursor == old_len;
                 s.backspace();
-                // Erase the echoed glyph on a terminal: BS, space, BS.
-                crate::serial::Serial::put_char('\u{8}');
-                crate::serial::Serial::put_char(' ');
-                crate::serial::Serial::put_char('\u{8}');
-                if !SUPPRESS_TTY_FB_ECHO.load(core::sync::atomic::Ordering::Relaxed) {
-                    crate::framebuffer::write_str("\u{8} \u{8}");
+                if was_end {
+                    crate::serial::Serial::put_char('\u{8}');
+                    crate::serial::Serial::put_char(' ');
+                    crate::serial::Serial::put_char('\u{8}');
+                    if !SUPPRESS_TTY_FB_ECHO.load(core::sync::atomic::Ordering::Relaxed) {
+                        crate::framebuffer::write_str("\u{8} \u{8}");
+                    }
+                } else {
+                    s.repaint(old_cursor, old_len);
                 }
             }
         }
         0x20..=0x7E | b'\t' => {
             if s.pend_n < PEND_MAX {
+                let old_cursor = s.cursor;
+                let old_len = s.pend_n;
+                let was_end = old_cursor == old_len;
                 s.insert(b);
-                crate::serial::Serial::put_char(b as char);
-                // Also echo to the framebuffer console — real hardware
-                // typically has no serial cable, so without this the
-                // user types and sees nothing on screen until Enter.
-                // Skipped while a fullscreen app renders its own echo
-                // (agent TUI prompt pane).
-                if !SUPPRESS_TTY_FB_ECHO.load(core::sync::atomic::Ordering::Relaxed) {
-                    let one = [b];
-                    if let Ok(slice) = core::str::from_utf8(&one) {
-                        crate::framebuffer::write_str(slice);
+                if was_end {
+                    crate::serial::Serial::put_char(b as char);
+                    if !SUPPRESS_TTY_FB_ECHO.load(core::sync::atomic::Ordering::Relaxed) {
+                        let one = [b];
+                        if let Ok(slice) = core::str::from_utf8(&one) {
+                            crate::framebuffer::write_str(slice);
+                        }
                     }
+                } else {
+                    s.repaint(old_cursor, old_len);
                 }
             }
         }

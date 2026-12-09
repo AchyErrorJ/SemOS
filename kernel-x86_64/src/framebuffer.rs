@@ -886,6 +886,38 @@ pub fn init(fb: &mut FrameBuffer) {
     *CONSOLE.lock() = Some(console);
 }
 
+pub fn cursor_position() -> (usize, usize) {
+    CONSOLE.lock().as_ref().map(|c| (c.cursor_x, c.cursor_y)).unwrap_or((0, 0))
+}
+
+pub fn cursor_left() {
+    if is_scrolled() {
+        return;
+    }
+    if let Some(ref mut c) = *CONSOLE.lock() {
+        if c.cursor_x > 0 {
+            c.cursor_x -= 1;
+        } else if c.cursor_y > 0 {
+            c.cursor_y -= 1;
+            c.cursor_x = c.cols.saturating_sub(1);
+        }
+    }
+}
+
+pub fn cursor_right() {
+    if is_scrolled() {
+        return;
+    }
+    if let Some(ref mut c) = *CONSOLE.lock() {
+        if c.cursor_x + 1 < c.cols {
+            c.cursor_x += 1;
+        } else if c.cursor_y + 1 < c.rows {
+            c.cursor_x = 0;
+            c.cursor_y += 1;
+        }
+    }
+}
+
 /// Write a string to the framebuffer console (no-op if not initialized).
 pub fn write_str(s: &str) {
     for byte in s.bytes() {

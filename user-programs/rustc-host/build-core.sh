@@ -46,16 +46,12 @@ echo "=== compiling core ==="
 echo "=== core done; artifacts: ==="
 ls -la "$DEPS"/libcore-* 2>/dev/null || true
 
-# compiler_builtins: STUB, not the full crate. core records an implicit
-# compiler_builtins dependency, so loading core (for /hello.rs front-end name
-# resolution) requires *a* crate named compiler_builtins with a matching
-# rustc/version stamp present — but /hello.rs links nothing, so only the
-# metadata shell is needed (design doc §7 scope guard: "No linking of a real
-# core"). The full compiler-builtins crate trips a prelude-injection quirk under
-# the host driver (bare core prelude macros `panic!`/`debug_assert!`/`matches!`
-# don't auto-resolve via `--extern core`, though explicit `use core::panic` does
-# — TODO if real codegen/link is ever needed). The `#[compiler_builtins]` attr
-# marks this AS compiler_builtins so it doesn't self-depend; built against core.
+# compiler_builtins: metadata STUB, not the full crate. core records an
+# implicit compiler_builtins dependency, so loading core requires a matching
+# metadata shell. Native links get the real arithmetic/memory routines from the
+# separate object-only semos-compiler-builtins.rlib runtime packed by
+# build-core-linux.sh. The `#[compiler_builtins]` attr marks this stub AS
+# compiler_builtins so it doesn't self-depend; built against core.
 echo "=== compiling compiler_builtins (STUB; satisfies core's implicit dep) ==="
 CBSTUB=/tmp/semos-cbstub.rs
 printf '#![feature(compiler_builtins)]\n#![compiler_builtins]\n#![no_builtins]\n#![no_std]\n' > "$CBSTUB"

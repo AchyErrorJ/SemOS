@@ -196,9 +196,10 @@ is no install state to preserve. The intended loop is **UEFI dual-boot**:
 > disk** from your OS partitions, or it will clobber the GPT. (Partition-offset
 > support to let it live safely inside a partition is tracked in the roadmap.)
 
-Debug-without-serial on metal works via: framebuffer + scrollback,
-**panic-dump to disk** (recover via `tools/read-panic-log.ps1`), and kernel-log
-streaming over UDP (`SYS_NETLOG` 132 → LAN listener).
+Debug-without-serial on metal works via framebuffer + scrollback, persistent
+panic/trial-health snapshots (readable after fallback with `paniclog`; legacy
+raw images also work with `tools/read-panic-log.ps1`), and continuous kernel-log
+streaming over UDP (`netlog start <ip> [port]`, `SYS_NETLOG` 132).
 
 ## Repo layout
 
@@ -206,7 +207,7 @@ streaming over UDP (`SYS_NETLOG` 132 → LAN listener).
 kernel-core/        # platform-independent crate
                     #   semantic objects, redactor, crypto, ramfs,
                     #   path namespace, scheduler, process table, syscall
-                    #   dispatch (75 syscalls, numbered 0–141 with gaps),
+                    #   dispatch (75 syscalls, numbered 0–146 with gaps),
                     #   TCP/IP (smoltcp), TLS 1.3, WireGuard, snapshot FS
 kernel-x86_64/      # x86_64 platform crate
                     #   GDT/TSS, IDT, paging, APIC, SYSCALL/SYSRET, FPU,

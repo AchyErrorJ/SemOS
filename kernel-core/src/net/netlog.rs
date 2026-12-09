@@ -4,7 +4,7 @@
 //! `state::sockets_mut()` is `pub(super)` and `smoltcp` isn't a direct dep of
 //! the x86_64 crate. So the actual datagram send lives here, next to the DNS
 //! resolver whose socket shape it mirrors. The x86_64 side drains its log ring
-//! and calls `send_udp(dest, port, bytes)` in ordinary syscall context.
+//! and calls `send_udp(dest, port, bytes)` in ordinary task/syscall context.
 //!
 //! UDP is fire-and-forget (no handshake, loss-tolerant) — right for a debug
 //! log: it can't stall the caller the way a TCP connect would if the listener
@@ -21,14 +21,14 @@ const LOCAL_PORT: u16 = 49154;
 const MTU: usize = 1400;
 
 static mut RX_META: [udp::PacketMetadata; 2] = [udp::PacketMetadata::EMPTY; 2];
-static mut TX_META: [udp::PacketMetadata; 16] = [udp::PacketMetadata::EMPTY; 16];
+static mut TX_META: [udp::PacketMetadata; 64] = [udp::PacketMetadata::EMPTY; 64];
 static mut RX_PAYLOAD: [u8; 1600] = [0; 1600];
 // TX payload must hold SEVERAL full datagrams: with only ~1.14 packets of
 // headroom (1600 B vs 1400 B MTU) every second chunk hits smoltcp's ring-wrap
-// padding path, which panics in `enqueue_with` ("range end index 1400 out of
-// range for slice of length 400") when a cold ARP leaves the first datagram
-// queued. 16 KiB holds the whole 8 KiB log ring with room to spare.
-static mut TX_PAYLOAD: [u8; 16384] = [0; 16384];
+// padding path, which panics in `enqueue_with` when a cold ARP leaves the first
+// datagram queued. Keep room for the full 64 KiB boot-log snapshot plus
+// ring-wrap padding while early ARP/DHCP traffic is still being polled out.
+static mut TX_PAYLOAD: [u8; 80 * 1024] = [0; 80 * 1024];
 
 /// Send `bytes` to `dest:port` as a sequence of MTU-sized UDP datagrams.
 /// Returns the number of bytes handed to the socket (0 if the stack is down or
@@ -38,9 +38,25 @@ pub fn send_udp(dest: Ipv4Address, port: u16, bytes: &[u8]) -> usize {
     if !super::state::is_initialized() || bytes.is_empty() {
         return 0;
     }
+    let _net = super::state::lock();
+    send_udp_locked(dest, port, bytes)
+}
+
+/// Panic-time variant: return immediately when the failed code already owns
+/// the network lock. No scheduler wait or allocation is permitted on this path.
+pub fn try_send_udp(dest: Ipv4Address, port: u16, bytes: &[u8]) -> usize {
+    if !super::state::is_initialized() || bytes.is_empty() {
+        return 0;
+    }
+    let Some(_net) = super::state::try_lock() else {
+        return 0;
+    };
+    send_udp_locked(dest, port, bytes)
+}
+
+fn send_udp_locked(dest: Ipv4Address, port: u16, bytes: &[u8]) -> usize {
     let remote = IpEndpoint::new(IpAddress::Ipv4(dest), port);
     let mut sent = 0usize;
-    let _net = super::state::lock();
     unsafe {
         let sockets = match super::state::sockets_mut() {
             Some(s) => s,
@@ -67,8 +83,6 @@ pub fn send_udp(dest: Ipv4Address, port: u16, bytes: &[u8]) -> usize {
                 .send_slice(pkt, remote)
                 .is_ok()
             {
-                // Poll so the datagram actually goes out (and ARP resolves on a
-                // cold send). A few polls is plenty on a LAN.
                 for _ in 0..64 {
                     super::state::poll_locked();
                 }

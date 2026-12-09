@@ -31,5 +31,6 @@ cp -r "$SRC" "$HERE/sysroot-src/library"
 
 echo "=== applying sysroot-src.patch (vendored-compiler deltas) ==="
 ( cd "$HERE/sysroot-src/library/core" && patch -p1 --binary < "$HERE/sysroot-src.patch" )
+( cd "$HERE/sysroot-src/library/alloc" && patch -p1 --binary < "$HERE/sysroot-alloc-src.patch" )
 
-echo "=== done. Now run: bash build-core.sh ==="
+echo "=== done. Now run: bash build-core-linux.sh ==="

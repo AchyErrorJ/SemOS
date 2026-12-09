@@ -23,45 +23,103 @@ pub use rustc_stable_hash::{
 };
 #[cfg(target_os = "none")]
 pub use rustc_hashes::{FromStableHash, StableHasherHash};
-// M27 iter 8: a real accumulating hasher. The previous SemOS stub no-op'd
-// every write and returned [0; 2] from finish() — "incremental hashes dead
-// per §1.3". But StableHasher also computes DefPathHash, which MUST be
-// collision-free *within a single compile* (two distinct DefPaths hashing
-// equal aborts compilation — the crate-root vs `core` collision we hit).
-// We don't need SipHash or cross-session/cross-arch stability (incremental
-// is dropped), only within-run uniqueness, so this is two independent
-// FNV-1a-style lanes with murmur3 fmix64 finalization. Note Hash64::from
-// reads only lane 0, so lane 0 must be well-distributed on its own.
+// SemOS uses the same SipHash-1-3-128 stream as rustc-stable-hash. Symbol
+// hashes must match artifacts produced by the host compiler, including the
+// version-dependent `__rustc` allocator ABI symbols.
 #[cfg(target_os = "none")]
+#[derive(Clone)]
 pub struct StableHasher {
-    a: u64,
-    b: u64,
+    v0: u64,
+    v2: u64,
+    v1: u64,
+    v3: u64,
+    length: usize,
+    tail: [u8; 8],
+    tail_len: usize,
 }
 #[cfg(target_os = "none")]
 impl StableHasher {
     pub fn new() -> Self {
-        Self { a: 0xcbf2_9ce4_8422_2325, b: 0x9e37_79b9_7f4a_7c15 }
-    }
-    #[inline]
-    fn put(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.a = (self.a ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
-            self.b = (self.b ^ byte as u64)
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .rotate_left(27);
+        Self {
+            v0: 0x736f6d6570736575,
+            v2: 0x6c7967656e657261,
+            v1: 0x646f72616e646f6d ^ 0xee,
+            v3: 0x7465646279746573,
+            length: 0,
+            tail: [0; 8],
+            tail_len: 0,
         }
     }
+
     #[inline]
-    fn fmix(mut x: u64) -> u64 {
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        x ^= x >> 33;
-        x
+    fn round(&mut self) {
+        self.v0 = self.v0.wrapping_add(self.v1);
+        self.v2 = self.v2.wrapping_add(self.v3);
+        self.v1 = self.v1.rotate_left(13) ^ self.v0;
+        self.v3 = self.v3.rotate_left(16) ^ self.v2;
+        self.v0 = self.v0.rotate_left(32);
+        self.v2 = self.v2.wrapping_add(self.v1);
+        self.v0 = self.v0.wrapping_add(self.v3);
+        self.v1 = self.v1.rotate_left(17) ^ self.v2;
+        self.v3 = self.v3.rotate_left(21) ^ self.v0;
+        self.v2 = self.v2.rotate_left(32);
     }
+
+    #[inline]
+    fn compress(&mut self, element: u64) {
+        self.v3 ^= element;
+        self.round();
+        self.v0 ^= element;
+    }
+
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) {
+        self.length = self.length.wrapping_add(bytes.len());
+        let mut offset = 0usize;
+        if self.tail_len != 0 {
+            let needed = 8 - self.tail_len;
+            let take = core::cmp::min(needed, bytes.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&bytes[..take]);
+            self.tail_len += take;
+            offset += take;
+            if self.tail_len < 8 {
+                return;
+            }
+            self.compress(u64::from_le_bytes(self.tail));
+            self.tail = [0; 8];
+            self.tail_len = 0;
+        }
+        while offset + 8 <= bytes.len() {
+            let mut element = [0u8; 8];
+            element.copy_from_slice(&bytes[offset..offset + 8]);
+            self.compress(u64::from_le_bytes(element));
+            offset += 8;
+        }
+        let remaining = bytes.len() - offset;
+        self.tail[..remaining].copy_from_slice(&bytes[offset..]);
+        self.tail_len = remaining;
+    }
+
+    fn finish128(&self) -> [u64; 2] {
+        let mut state = self.clone();
+        let final_element = ((state.length as u64 & 0xff) << 56)
+            | u64::from_le_bytes(state.tail);
+        state.compress(final_element);
+        state.v2 ^= 0xee;
+        state.round();
+        state.round();
+        state.round();
+        let low = state.v0 ^ state.v1 ^ state.v2 ^ state.v3;
+        state.v1 ^= 0xdd;
+        state.round();
+        state.round();
+        state.round();
+        let high = state.v0 ^ state.v1 ^ state.v2 ^ state.v3;
+        [low, high]
+    }
+
     pub fn finish<T: FromStableHash<Hash = StableHasherHash>>(self) -> T {
-        T::from(StableHasherHash([Self::fmix(self.a), Self::fmix(self.b ^ self.a)]))
+        T::from(StableHasherHash(self.finish128()))
     }
     pub fn write(&mut self, bytes: &[u8]) { self.put(bytes); }
     pub fn write_u8(&mut self, i: u8) { self.put(&[i]); }
@@ -83,8 +141,11 @@ impl Default for StableHasher {
 }
 #[cfg(target_os = "none")]
 impl core::hash::Hasher for StableHasher {
-    fn write(&mut self, b: &[u8]) { self.put(b); }
-    fn finish(&self) -> u64 { Self::fmix(self.a) }
+    fn write(&mut self, bytes: &[u8]) { self.put(bytes); }
+    fn finish(&self) -> u64 {
+        let [low, high] = self.finish128();
+        low.wrapping_mul(3).wrapping_add(high)
+    }
 }
 
 /// Something that implements `HashStable<CTX>` can be hashed in a way that is

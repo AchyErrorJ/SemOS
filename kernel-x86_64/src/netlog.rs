@@ -1,41 +1,28 @@
 //! netlog — mirror the kernel log to a LAN listener over UDP.
 //!
-//! The whole point: when the agent (or anything) misbehaves on hardware there's
-//! no way to see the log without standing in front of the screen. `serial::_print`
-//! is the single choke point every `print!`/`println!` funnels through, so we
-//! copy each byte into a small ring there — cheap, no alloc, no net — and a
-//! separate `SYS_NETLOG` syscall drains the ring and UDP-sends it to your Mac
-//! (run `nc -u -l 9000` there).
+//! `serial::_print` is the single choke point for kernel output. It only copies
+//! bytes into this ring: sending from that context could re-enter the network
+//! stack and deadlock. Normal task/syscall context drains the ring instead.
 //!
-//! Split deliberately:
-//!   * `_print` → `netlog::write_str` runs with interrupts OFF holding the
-//!     serial lock. It must not touch the network stack: UDP send needs
-//!     `net::poll`, which prints status (recursion) and could re-enter `_print`
-//!     (deadlock). So this stage only copies bytes.
-//!   * `SYS_NETLOG` → `send_log` runs in normal syscall context and owns the
-//!     UDP socket. Send happens here, never from inside `_print`.
-//!
-//! UDP is fire-and-forget — no handshake, loss-tolerant, and it can't stall the
-//! console the way a TCP connect would if the Mac isn't listening. The cost is
-//! best-effort delivery, which is fine for a debug log.
-//!
-//! The UDP send itself lives in `kernel_core::net::netlog::send_udp` — the
-//! socket set and smoltcp aren't reachable from this crate.
+//! `netlog <ip> [port]` retains the original one-shot drain. `netlog start`
+//! enables a background stream, and SEMOS_NETLOG_TARGET=ip[:port] enables the
+//! same stream from boot so trial kernels need no console input. UDP remains
+//! best-effort: an unreachable listener cannot stall the console or a panic.
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Ring capacity. Big enough to hold the boot banner + a whole agent session's
-/// worth of lines; on overflow the oldest bytes are dropped (it's a debug log,
-/// not a journal — losing the head is the right trade).
-const CAP: usize = 8192;
+/// Match the framebuffer scrollback capacity. The buffer used for sending is
+/// heap-allocated; a 64 KiB local array would consume a whole task stack.
+const CAP: usize = 64 * 1024;
 
-/// The log ring. `head` is the next write index, `len` the valid byte count;
-/// the oldest byte is at `(head + CAP - len) % CAP`. Single-writer (the serial
-/// `_print`, single-core) + a syscall-context reader that only ever *shrinks*
-/// `len`, so a plain `static mut` with the existing access discipline is fine.
 static mut BUF: [u8; CAP] = [0; CAP];
 static mut HEAD: usize = 0;
 static mut LEN: usize = 0;
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+static SEND_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUTO_INIT: AtomicBool = AtomicBool::new(false);
+static STREAM_TARGET: spin::Mutex<Option<([u8; 4], u16)>> = spin::Mutex::new(None);
 
 /// Append `s` to the ring. Called from `serial::_print` with interrupts off —
 /// keep this a pure memory copy, no locks, no alloc, no printing.
@@ -50,14 +37,11 @@ pub fn write_str(s: &str) {
             if *len < CAP {
                 *len += 1;
             }
-            // On overflow (len already CAP) the byte we just overwrote was the
-            // oldest — exactly the drop-oldest behaviour we want.
         }
     }
+    TOTAL.fetch_add(s.len() as u64, Ordering::Relaxed);
 }
 
-/// Format into the ring via the `core::fmt` machinery (shared with serial in
-/// `_print`). Errors are ignored — best-effort log.
 struct RingWriter;
 impl fmt::Write for RingWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -101,8 +85,6 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
 /// Parse `ip` or `ip:port`. Port defaults to 9000. Returns (octets, port).
 fn parse_target(s: &str) -> Option<([u8; 4], u16)> {
     let (ip, port) = match s.rfind(':') {
-        // Only treat the tail as a port if there's exactly one ':' (a bare
-        // IPv4 literal has none; anything else we don't try to be clever about).
         Some(c) if s.matches(':').count() == 1 => {
             let p: u32 = s[c + 1..].parse().ok()?;
             if p == 0 || p > 65535 {
@@ -115,47 +97,212 @@ fn parse_target(s: &str) -> Option<([u8; 4], u16)> {
     Some((parse_ipv4(ip)?, port))
 }
 
+fn print_target(octets: [u8; 4], port: u16) {
+    crate::print!(
+        "{}.{}.{}.{}:{}",
+        octets[0], octets[1], octets[2], octets[3], port
+    );
+}
+
+fn ensure_auto_target() {
+    if AUTO_INIT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(target) = option_env!("SEMOS_NETLOG_TARGET") {
+        if let Some((octets, port)) = parse_target(target) {
+            *STREAM_TARGET.lock() = Some((octets, port));
+            crate::print!("[netlog] continuous stream -> ");
+            print_target(octets, port);
+            crate::println!();
+        } else {
+            crate::println!("[netlog] invalid SEMOS_NETLOG_TARGET — stream disabled");
+        }
+    }
+}
+
+pub fn streaming_target() -> Option<([u8; 4], u16)> {
+    ensure_auto_target();
+    *STREAM_TARGET.lock()
+}
+
+/// Background-task entry point. Before DHCP/static networking is ready the
+/// ring is left untouched, so early boot bytes are not discarded.
+pub fn pump() -> u64 {
+    let Some((octets, port)) = streaming_target() else {
+        return 0;
+    };
+    if !kernel_core::net::is_initialized() {
+        return 0;
+    }
+    send_log(octets, port)
+}
+
+/// Health-gate probe: proves that a marker and the current boot log can be
+/// handed to the NIC. UDP delivery itself remains best-effort; the hardware
+/// acceptance test additionally checks the receiver.
+pub fn health_ping() -> bool {
+    if streaming_target().is_none() {
+        crate::println!("[netlog] health ping unavailable: no stream target configured");
+        return false;
+    }
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    let mut ready = false;
+    for _ in 0..40 {
+        if kernel_core::net::is_initialized() {
+            let status = kernel_core::net::status();
+            if !status.dhcp_started || status.dhcp_configured {
+                ready = true;
+                break;
+            }
+        }
+        kernel_core::net::poll();
+        let _ = dispatch(SYS_SLEEP, 31, 0, 0, 0);
+    }
+    if !ready {
+        crate::println!("[netlog] health ping unavailable: network/DHCP is not ready");
+        return false;
+    }
+    crate::println!("[rebuild] health netlog marker tag={}", crate::SEMOS_BUILD_TAG);
+    // The background pump may already own SEND_ACTIVE. Let that send finish
+    // instead of mistaking normal contention for a network failure.
+    for _ in 0..20 {
+        if pump() != 0 {
+            return true;
+        }
+        let _ = dispatch(SYS_SLEEP, 31, 0, 0, 0);
+    }
+    crate::println!("[netlog] health ping failed after repeated send attempts");
+    false
+}
+
+/// Final best-effort UDP flush from the panic handler. This path allocates
+/// nothing and never waits for either the stream or network mutex.
+pub fn panic_flush() -> u64 {
+    const CHUNK: usize = 1400;
+    static mut PANIC_BUF: [u8; CHUNK] = [0; CHUNK];
+
+    if SEND_ACTIVE.swap(true, Ordering::AcqRel) {
+        return 0;
+    }
+    if !AUTO_INIT.load(Ordering::Acquire) {
+        ensure_auto_target();
+    }
+    let target = match STREAM_TARGET.try_lock() {
+        Some(guard) => *guard,
+        None => {
+            SEND_ACTIVE.store(false, Ordering::Release);
+            return 0;
+        }
+    };
+    let Some((octets, port)) = target else {
+        SEND_ACTIVE.store(false, Ordering::Release);
+        return 0;
+    };
+    let dest = kernel_core::net::Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
+    let (head, count) = unsafe {
+        (*core::ptr::addr_of!(HEAD), *core::ptr::addr_of!(LEN))
+    };
+    let start = (head + CAP - count) % CAP;
+    let mut off = 0usize;
+    let mut total = 0usize;
+    while off < count {
+        let take = (count - off).min(CHUNK);
+        unsafe {
+            let ring = &*core::ptr::addr_of!(BUF);
+            let chunk = &mut *core::ptr::addr_of_mut!(PANIC_BUF);
+            for i in 0..take {
+                chunk[i] = ring[(start + off + i) % CAP];
+            }
+        }
+        let sent = unsafe {
+            kernel_core::net::netlog::try_send_udp(
+                dest,
+                port,
+                &core::ptr::addr_of!(PANIC_BUF).as_ref().unwrap()[..take],
+            )
+        };
+        total += sent;
+        off += take;
+        if sent != take {
+            break;
+        }
+    }
+    SEND_ACTIVE.store(false, Ordering::Release);
+    total as u64
+}
+
 #[cfg(feature = "agent-checkpoints")]
 pub fn checkpoint() {
-    if let Some(target) = option_env!("SEMOS_NETLOG_TARGET") {
-        run(target.as_ptr() as u64, target.len() as u64);
-    }
+    let _ = pump();
 }
 
 #[cfg(not(feature = "agent-checkpoints"))]
 pub fn checkpoint() {}
 
-/// SYS_NETLOG entry point: drain the ring and UDP-send it to `target` ("a.b.c.d"
-/// or "a.b.c.d:port"). Runs in normal syscall context. Returns the number of
-/// bytes sent (0 if the log is empty, the stack is down, or the target is bad).
+/// SYS_NETLOG entry point. A plain target performs the legacy one-shot drain.
+/// The sem-sh builtin also passes "start <target>", "stop", and "status"
+/// through this ABI, preserving syscall 132's existing argument layout.
 pub fn run(target_ptr: u64, target_len: u64) -> u64 {
-    // Copy the target string out of caller memory. A user caller can't hand us
-    // a kernel pointer here: the syscall dispatcher validated the range first.
-    let mut tbuf = [0u8; 64];
+    let mut tbuf = [0u8; 80];
     let n = (target_len as usize).min(tbuf.len());
-    if n == 0 {
-        return 0;
+    if n == 0 || target_len as usize > tbuf.len() {
+        return u64::MAX;
     }
     let target = unsafe {
         core::ptr::copy_nonoverlapping(target_ptr as *const u8, tbuf.as_mut_ptr(), n);
         match core::str::from_utf8(&tbuf[..n]) {
             Ok(s) => s.trim(),
-            Err(_) => return 0,
+            Err(_) => return u64::MAX,
         }
     };
-    let (octets, port) = match parse_target(target) {
-        Some(t) => t,
-        None => return 0,
-    };
-    send_log(octets, port)
+    match target {
+        "stop" => {
+            ensure_auto_target();
+            let was_enabled = STREAM_TARGET.lock().take().is_some();
+            crate::println!("netlog: continuous stream stopped");
+            was_enabled as u64
+        }
+        "status" => match streaming_target() {
+            Some((octets, port)) => {
+                crate::print!("netlog: continuous stream enabled -> ");
+                print_target(octets, port);
+                crate::println!();
+                1
+            }
+            None => {
+                crate::println!("netlog: continuous stream disabled");
+                0
+            }
+        },
+        _ => {
+            if let Some(spec) = target.strip_prefix("start ") {
+                ensure_auto_target();
+                let Some((octets, port)) = parse_target(spec.trim()) else {
+                    return u64::MAX;
+                };
+                *STREAM_TARGET.lock() = Some((octets, port));
+                crate::print!("netlog: continuous stream enabled -> ");
+                print_target(octets, port);
+                crate::println!();
+                return pump();
+            }
+            let Some((octets, port)) = parse_target(target) else {
+                return 0;
+            };
+            send_log(octets, port)
+        }
+    }
 }
 
-/// Drain the ring and hand it to the kernel-core UDP sender in MTU-sized
-/// datagrams. Best-effort: returns bytes actually handed to the socket.
+/// Snapshot then send the ring in MTU-sized datagrams. Only successfully sent
+/// snapshots are drained; a down network therefore cannot erase the evidence.
 fn send_log(octets: [u8; 4], port: u16) -> u64 {
-    // Snapshot the ring out from under the writer (drain). We take the bytes
-    // now so the socket send below never races `_print` appending more.
-    let mut logbuf = [0u8; CAP];
+    if SEND_ACTIVE.swap(true, Ordering::AcqRel) {
+        return 0;
+    }
+
+    let snapshot_total = TOTAL.load(Ordering::Acquire);
+    let mut logbuf = alloc::vec![0u8; CAP];
     let count = unsafe {
         let buf = &*core::ptr::addr_of!(BUF);
         let head = *core::ptr::addr_of!(HEAD);
@@ -164,13 +311,22 @@ fn send_log(octets: [u8; 4], port: u16) -> u64 {
         for i in 0..len {
             logbuf[i] = buf[(start + i) % CAP];
         }
-        // Mark drained: new writes start a fresh ring.
-        *core::ptr::addr_of_mut!(LEN) = 0;
         len
     };
-    if count == 0 {
-        return 0;
+    let sent = if count == 0 {
+        0
+    } else {
+        let dest = kernel_core::net::Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
+        kernel_core::net::netlog::send_udp(dest, port, &logbuf[..count])
+    };
+
+    if sent != 0 {
+        // Preserve bytes appended while the socket send was in progress.
+        let added = TOTAL.load(Ordering::Acquire).saturating_sub(snapshot_total);
+        unsafe {
+            *core::ptr::addr_of_mut!(LEN) = (added as usize).min(CAP);
+        }
     }
-    let dest = kernel_core::net::Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
-    kernel_core::net::netlog::send_udp(dest, port, &logbuf[..count]) as u64
+    SEND_ACTIVE.store(false, Ordering::Release);
+    sent as u64
 }

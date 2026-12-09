@@ -209,9 +209,16 @@ pub fn init_with_ipconfig(
     }
 }
 
+static NET_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
 pub(super) fn lock() -> crate::sync::MutexGuard<'static, ()> {
-    static NET_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
     NET_LOCK.lock()
+}
+
+/// Panic-time logging must never wait behind a lock held by the code that just
+/// failed. Contention simply selects the persistent disk postmortem channel.
+pub(super) fn try_lock() -> Option<crate::sync::MutexGuard<'static, ()>> {
+    NET_LOCK.try_lock()
 }
 
 /// Drive one tick of the network stack. Call this from the scheduler
