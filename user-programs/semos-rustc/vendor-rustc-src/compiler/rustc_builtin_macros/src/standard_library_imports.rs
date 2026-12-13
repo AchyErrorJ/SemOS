@@ -48,7 +48,7 @@ pub fn inject(
 
     let item = cx.item(
         span,
-        ast::AttrVec::new(),
+        thin_vec![cx.attr_word(sym::macro_use, span)],
         ast::ItemKind::ExternCrate(None, Ident::new(name, ident_span)),
     );
 

@@ -7,6 +7,7 @@ edition = "2024"
 # tidy-alphabetical-start
 bitflags = "2.4.1"
 hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"] }
+odht = { version = "0.3.1", features = ["nightly"] }
 rustc_abi = { path = "../rustc_abi" }
 rustc_ast = { path = "../rustc_ast" }
 rustc_attr_parsing = { path = "../rustc_attr_parsing" }
@@ -38,12 +39,9 @@ tracing = { version = "0.1", default-features = false }
 # M27 §1.2 + Phase 5b Stage E iter 5: host-only deps.
 # libloading + tempfile gated since the plugin loader is dead on SemOS
 # (semos-rustc statically links cg_clif and never loads proc-macros).
-# odht pulls crc32fast + std I/O; incremental compilation is dropped per
-# §1.3 so odht use sites are dead on target.
 [target.'cfg(not(target_os = "none"))'.dependencies]
 # tidy-alphabetical-start
 libloading = "0.8.0"
-odht = { version = "0.3.1", features = ["nightly"] }
 tempfile = "3.7.1"
 # tidy-alphabetical-end
 

@@ -208,7 +208,6 @@ impl<'a, 'tcx> SpanEncoder for EncodeContext<'a, 'tcx> {
                 if offset < last_location {
                     let needed = bytes_needed(offset);
                     SpanTag::indirect(true, needed as u8).encode(self);
-                    #[cfg(not(target_os = "none"))]
                     self.opaque.write_with(|dest| {
                         *dest = offset.to_le_bytes();
                         needed
@@ -216,7 +215,6 @@ impl<'a, 'tcx> SpanEncoder for EncodeContext<'a, 'tcx> {
                 } else {
                     let needed = bytes_needed(last_location);
                     SpanTag::indirect(false, needed as u8).encode(self);
-                    #[cfg(not(target_os = "none"))]
                     self.opaque.write_with(|dest| {
                         *dest = last_location.to_le_bytes();
                         needed

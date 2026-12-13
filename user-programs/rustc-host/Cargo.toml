@@ -34,6 +34,7 @@ lto = false
 # option B: replicate semos-rustc's [patch.crates-io] so host uses the vendored
 # no_std cranelift + supporting forks (with the SemOS-added cg_clif API stubs).
 [patch.crates-io]
+odht = { path = "../semos-rustc/vendor-externals/odht" }
 tracing-core = { path = "../semos-rustc/vendor-externals/tracing-core" }
 scoped-tls = { path = "../semos-rustc/vendor-externals/scoped-tls" }
 either = { path = "../semos-rustc/vendor-externals/either" }

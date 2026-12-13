@@ -57,7 +57,7 @@ wait_for() {
 }
 fail() { echo "$1"; host_export; tail -100 "$LOG"; exit 1; }
 wait_for 'rlib write OK' 180 || fail 'on-box rlib emission failed'
-wait_for 'rlib smoke: PASS' 360 || fail 'rlib consumer failed'
+wait_for 'rlib smoke: PASS' 720 || fail 'rlib consumer failed'
 wait_for 'script complete' 30 || fail 'rlib test did not complete'
 grep -a 'rlib\|aot_semos' "$LOG" | tail -30
 host_export

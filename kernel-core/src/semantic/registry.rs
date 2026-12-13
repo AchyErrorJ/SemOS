@@ -6,11 +6,14 @@
 //! - Lookup is O(1) via hash table
 //! - Objects can be found by semantic similarity (future: vector search)
 
+use alloc::vec::Vec;
+
 use super::suid::SUID;
 use super::object::{SemanticObject, SecurityTier};
 
-/// Maximum objects in the registry
-pub const MAX_OBJECTS: usize = 1024;
+/// Maximum objects in the registry. Storage grows on demand instead of
+/// reserving this entire array in kernel BSS.
+pub const MAX_OBJECTS: usize = 16384;
 
 /// Registry entry (for hash table)
 struct RegistryEntry {
@@ -33,9 +36,7 @@ pub struct ObjectRegistry {
     /// Hash table buckets
     buckets: [Bucket; Self::NUM_BUCKETS],
     /// Object storage
-    entries: [Option<RegistryEntry>; MAX_OBJECTS],
-    /// Free list head
-    free_head: Option<usize>,
+    entries: Vec<Option<RegistryEntry>>,
     /// Number of objects
     count: usize,
 }
@@ -46,25 +47,21 @@ impl ObjectRegistry {
 
     /// Create a new empty registry
     pub const fn new() -> Self {
-        // Can't use loops in const fn, so we use a workaround
         const EMPTY_BUCKET: Bucket = Bucket { head: None };
-        const EMPTY_ENTRY: Option<RegistryEntry> = None;
 
         Self {
             buckets: [EMPTY_BUCKET; Self::NUM_BUCKETS],
-            entries: [EMPTY_ENTRY; MAX_OBJECTS],
-            free_head: Some(0),
+            entries: Vec::new(),
             count: 0,
         }
     }
 
     /// Initialize the registry (must be called once at startup)
     pub fn init(&mut self) {
-        // Build free list
-        for i in 0..MAX_OBJECTS - 1 {
-            self.entries[i] = None;
+        for bucket in &mut self.buckets {
+            bucket.head = None;
         }
-        self.free_head = Some(0);
+        self.entries.clear();
         self.count = 0;
     }
 
@@ -75,15 +72,19 @@ impl ObjectRegistry {
         hash & (Self::NUM_BUCKETS - 1)
     }
 
-    /// Allocate an entry slot from free list
+    /// Allocate an entry slot, growing the backing vector on demand.
     fn alloc_entry(&mut self) -> Option<usize> {
-        // Find first empty slot
-        for i in 0..MAX_OBJECTS {
-            if self.entries[i].is_none() {
-                return Some(i);
-            }
+        if self.count >= MAX_OBJECTS {
+            return None;
         }
-        None
+        if let Some(idx) = self.entries.iter().position(Option::is_none) {
+            return Some(idx);
+        }
+        if self.entries.try_reserve(1).is_err() {
+            return None;
+        }
+        self.entries.push(None);
+        Some(self.entries.len() - 1)
     }
 
     /// Insert an object into the registry
@@ -273,4 +274,22 @@ pub fn global_registry_holder() -> Option<(&'static str, u32)> {
 /// Initialize the global registry
 pub fn init_global_registry() {
     GLOBAL_REGISTRY.lock().init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grows_beyond_the_legacy_fixed_capacity() {
+        let mut registry = ObjectRegistry::new();
+        for index in 0..1100u64 {
+            let suid = SUID::new(index, index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            assert!(registry.insert(SemanticObject::new(suid, SecurityTier::Public, 0)));
+        }
+
+        assert_eq!(registry.len(), 1100);
+        let last = SUID::new(1099, 1099u64.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        assert!(registry.get(&last).is_some());
+    }
 }

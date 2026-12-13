@@ -22,6 +22,8 @@
 #![allow(dead_code)]
 #![allow(static_mut_refs)]
 
+extern crate alloc;
+
 pub mod platform;
 pub mod sync;
 pub mod memory;

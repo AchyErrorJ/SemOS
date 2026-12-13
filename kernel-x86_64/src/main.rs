@@ -36,7 +36,7 @@ extern crate alloc;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::panic::PanicInfo;
 
-/// Kernel global allocator — wraps the 16 MiB free-list heap arena
+/// Kernel global allocator — wraps the 128 MiB free-list heap arena
 /// (`kernel_core::memory::heap`, initialised at boot before any allocation).
 /// Enables `alloc` (Box/Vec/String) inside the kernel, used by tiny-skia for
 /// 2D vector rendering (M8) and available for later kernel work. The same
@@ -1603,6 +1603,7 @@ fn source_test_task() {
 
 #[cfg(feature = "rlib-test")]
 fn rlib_test_task() {
+    use kernel_core::fs::paths::Namespace;
     use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
     fn push(command: &str) {
         for &byte in command.as_bytes() {
@@ -1619,7 +1620,12 @@ fn rlib_test_task() {
     push("sem-git commit /tmp export onbox rlib\n");
     let _ = dispatch(SYS_SLEEP, 60 * 62, 0, 0, 0);
     push("semos-rustc /rlib-smoke.rs -o /tmp/rlib-smoke --extern semos_srbl=/tmp/libsemos_srbl.rlib -C overflow-checks=off\n");
-    let _ = dispatch(SYS_SLEEP, 240 * 62, 0, 0, 0);
+    for _ in 0..600 {
+        if Namespace::resolve("/tmp/rlib-smoke").is_ok() {
+            break;
+        }
+        let _ = dispatch(SYS_SLEEP, 62, 0, 0, 0);
+    }
     push("/tmp/rlib-smoke\n");
     let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
     println!("[rlib-test] script complete");

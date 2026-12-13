@@ -59,13 +59,7 @@ impl DefPathTable {
 
         // Check for hash collisions of DefPathHashes. These should be
         // exceedingly rare.
-        // Stage F8: odht::HashTableOwned takes refs; BTreeMap takes
-        // owned values. Hash64 and DefIndex are Copy so dereferencing
-        // is fine on both targets.
-        #[cfg(not(target_os = "none"))]
         let prev = self.def_path_hash_to_index.insert(&local_hash, &index);
-        #[cfg(target_os = "none")]
-        let prev = self.def_path_hash_to_index.insert(local_hash, index);
         if let Some(existing) = prev {
             let def_path1 = DefPath::make(LOCAL_CRATE, existing, |idx| self.def_key(idx));
             let def_path2 = DefPath::make(LOCAL_CRATE, index, |idx| self.def_key(idx));
@@ -444,14 +438,7 @@ impl Definitions {
         self.table
             .def_path_hash_to_index
             .get(&hash.local_hash())
-            // Stage F8: odht (host) returns owned DefIndex (Copy); BTreeMap
-            // (target) returns `&DefIndex` which needs a deref.
-            .map(|local_def_index| LocalDefId {
-                #[cfg(target_os = "none")]
-                local_def_index: *local_def_index,
-                #[cfg(not(target_os = "none"))]
-                local_def_index,
-            })
+            .map(|local_def_index| LocalDefId { local_def_index })
     }
 
     pub fn def_path_hash_to_def_index_map(&self) -> &DefPathHashMap {

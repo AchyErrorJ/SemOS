@@ -40,6 +40,16 @@ main!(fn main() {
         let status = run_script(&args[2]);
         process::exit(status);
     }
+    if args.len() >= 3 && args[1] == "-f" {
+        let status = match fs::read(&args[2]) {
+            Ok(bytes) => run_script_strict(&String::from_utf8_lossy(&bytes)),
+            Err(_) => {
+                println!("sem-sh: cannot read script {}", args[2]);
+                1
+            }
+        };
+        process::exit(status);
+    }
     // Interactive REPL.
     repl();
 });
@@ -95,6 +105,14 @@ fn repl() -> ! {
 /// Run a script: split into commands on `;` and newlines, run each in order.
 /// Returns the last command's exit status.
 fn run_script(script: &str) -> i32 {
+    run_script_impl(script, false)
+}
+
+fn run_script_strict(script: &str) -> i32 {
+    run_script_impl(script, true)
+}
+
+fn run_script_impl(script: &str, stop_on_error: bool) -> i32 {
     let mut status = 0;
     for piece in script.split(|c| c == ';' || c == '\n') {
         let cmd = piece.trim();
@@ -102,6 +120,9 @@ fn run_script(script: &str) -> i32 {
             continue;
         }
         status = run_conditional(cmd);
+        if stop_on_error && status != 0 {
+            break;
+        }
     }
     status
 }
@@ -1289,7 +1310,12 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             // No syscall enumerates the env block, so `env KEY...` prints the
             // named vars (bare `env` is a no-op for now).
             for key in &argv[1..] {
-                if let Ok(v) = env::var(key) {
+                if let Some((key, value)) = key.split_once('=') {
+                    if env::set_var(key, value).is_err() {
+                        println!("env: cannot set {}", key);
+                        return 1;
+                    }
+                } else if let Ok(v) = env::var(key) {
                     println!("{}={}", key, v);
                 }
             }

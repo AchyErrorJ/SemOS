@@ -66,7 +66,7 @@ fail() {
 
 wait_for 'sem-sh\$' 120 || fail 'shell did not start'
 wait_for 'SHA-256 verified' 300 || fail 'source import failed'
-wait_for 'initialized SemOS Git repository in /src/.git' 30 || fail 'repository init failed'
+wait_for 'initialized SemOS Git repository in /src/.git' 120 || fail 'repository init failed'
 wait_for '[0-9a-f]\{40\} initial on-box source import' 200 || fail 'on-box source commit failed'
 wait_for 'pub mod sha256' 60 || fail 'imported source is not readable'
 wait_for 'script complete' 30 || fail 'source test did not complete'

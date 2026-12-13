@@ -7,7 +7,7 @@
 //!
 //! # Design
 //!
-//! - **Fixed 16 MiB arena** carved out of `static mut HEAP_ARENA`. Sized
+//! - **Fixed 128 MiB arena** carved out of `static mut HEAP_ARENA`. Sized
 //!   to fit comfortably under the kernel's existing BSS budget while
 //!   leaving enough headroom for cargo's working-set during a small
 //!   build. Bump or shrink later based on real telemetry.
@@ -40,8 +40,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Arena size — 16 MiB. Tunable via this single constant.
-const HEAP_SIZE: usize = 16 * 1024 * 1024;
+/// Arena size — 128 MiB. Tunable via this single constant.
+const HEAP_SIZE: usize = 128 * 1024 * 1024;
 
 /// Minimum size of a free block (including the 16-byte header).
 /// Sized so the smallest payload meets x86_64 SIMD alignment.

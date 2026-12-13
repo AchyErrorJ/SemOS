@@ -73,17 +73,15 @@ pub const MAX_PATH_LEN: usize = 256;
 /// needs a bound).
 pub const MAX_PATH_DEPTH: usize = 32;
 
-/// Maximum entries a single directory holds. Directory content is now stored
-/// via `from_bytes` (heap-backed, like files) rather than 256-byte inline, so
-/// the limit is the serialization buffer (`DIR_CONTENT_MAX`) not inline size.
-/// 64 entries is right for a dedicated work OS — a handful of apps, system
-/// tools, and documents per directory — without being unbounded.
-pub const MAX_DIR_ENTRIES: usize = 64;
+/// Maximum entries a single directory holds. Git's loose-object directory
+/// needs all 256 two-hex-digit fanout entries. A zero count byte represents
+/// 256 when entry bytes follow; an empty directory remains the single byte 0,
+/// so existing snapshots and journal records keep their original meaning.
+pub const MAX_DIR_ENTRIES: usize = 256;
 
-/// Serialization-buffer size for a directory's content: `[count: u8]` + up to
-/// `MAX_DIR_ENTRIES` entries of `[len:1][name:≤31][suid:16]` = ≤ 48 B each.
-/// 1 + 64·48 = 3073 → round up to 4096.
-pub const DIR_CONTENT_MAX: usize = 4096;
+/// Maximum serialized directory size: one count byte plus 256 entries of
+/// `[len:1][name:≤63][suid:16]`.
+pub const DIR_CONTENT_MAX: usize = 1 + MAX_DIR_ENTRIES * (1 + MAX_COMPONENT_LEN + 16);
 
 /// Well-known SUID for the root directory. System type (TYPE_SYSTEM=15)
 /// so it can't be confused with content-addressed or random user SUIDs.
@@ -198,14 +196,22 @@ pub fn split_parent(path: &str) -> Result<(&str, &str), FsError> {
 //     [name: name_len bytes, UTF-8]
 //     [suid: 16 bytes, high then low, big-endian]
 //
-// The format is variable-length — short names use less space, so a
-// typical 8-char-name directory fits more entries in the same 256-byte
-// inline budget than a fixed-size layout. The kernel never trusts the
-// content; every parse validates its bounds.
+// A zero count with entry bytes following means 256 entries. The kernel never
+// trusts the content; every parse validates its bounds.
 
 /// Total bytes a directory entry occupies on disk: 1 (name_len) +
 /// name_len + 16 (SUID).
 fn entry_byte_len(name_len: usize) -> usize { 1 + name_len + 16 }
+
+fn dir_entry_count(content: &[u8]) -> usize {
+    if content.len() == 1 && content[0] == 0 {
+        0
+    } else if content[0] == 0 {
+        256
+    } else {
+        content[0] as usize
+    }
+}
 
 /// Helper struct for walking a directory's packed bytes.
 pub struct DirEntries<'a> {
@@ -226,7 +232,7 @@ impl<'a> DirEntries<'a> {
     /// fields until iteration — those errors get returned per-step.
     pub fn parse(content: &'a [u8]) -> Result<Self, FsError> {
         if content.is_empty() { return Err(FsError::Corrupt); }
-        let count = content[0] as usize;
+        let count = dir_entry_count(content);
         if count > MAX_DIR_ENTRIES { return Err(FsError::Corrupt); }
         Ok(Self { bytes: &content[1..], count, cursor: 0, yielded: 0 })
     }
@@ -282,7 +288,7 @@ fn insert_dir_entry(
 
     // Parse existing to make sure we're not silently appending after
     // junk + to reject duplicates.
-    let existing_count = if existing.is_empty() { 0 } else { existing[0] as usize };
+    let existing_count = if existing.is_empty() { 0 } else { dir_entry_count(existing) };
     if existing_count >= MAX_DIR_ENTRIES { return Err(FsError::DirectoryFull); }
 
     if !existing.is_empty() {
@@ -321,7 +327,7 @@ fn remove_dir_entry(
     out: &mut [u8],
 ) -> Result<(usize, SUID), FsError> {
     if existing.is_empty() { return Err(FsError::NotFound); }
-    let existing_count = existing[0] as usize;
+    let existing_count = dir_entry_count(existing);
     if existing_count == 0 { return Err(FsError::NotFound); }
 
     // First scan finds the target entry and computes its byte range.
@@ -774,10 +780,9 @@ mod serial {
     const OBJ_HEADER: usize = 16 + 1 + 1 + 2 + 8 + 8 + 4;
     //                       suid + tier + type + rsvd + ctime + mtime + clen(u32)
 
-    /// Maximum reachable objects we'll serialize in one snapshot. The
-    /// registry caps at MAX_OBJECTS (1024) but the path namespace
-    /// will be much smaller in practice; bounding here keeps the
-    /// BFS queue static.
+    /// Maximum reachable objects we'll serialize in one snapshot. Larger
+    /// namespaces use the write-through journal rather than this bounded
+    /// legacy snapshot queue.
     const MAX_QUEUE: usize = 256;
 
     pub fn serialize_namespace(buf: &mut [u8]) -> Result<usize, FsError> {
@@ -948,7 +953,7 @@ fn lookup_in_dir(parent_suid: SUID, name: &str) -> Result<SUID, FsError> {
 fn add_child(parent_suid: SUID, name: &str, suid: SUID) -> Result<(), FsError> {
     // Snapshot existing content into a local buffer so we can reborrow
     // the registry mutably for the rewrite.
-    let mut scratch = [0u8; DIR_CONTENT_MAX];
+    let mut scratch = alloc::vec![0u8; DIR_CONTENT_MAX];
     let existing_len = {
         let registry = global_registry();
         let parent = registry.get(&parent_suid).ok_or(FsError::NotFound)?;
@@ -961,7 +966,7 @@ fn add_child(parent_suid: SUID, name: &str, suid: SUID) -> Result<(), FsError> {
         bytes.len()
     };
 
-    let mut new_buf = [0u8; DIR_CONTENT_MAX];
+    let mut new_buf = alloc::vec![0u8; DIR_CONTENT_MAX];
     let new_len = insert_dir_entry(&scratch[..existing_len], name, suid, &mut new_buf)?;
 
     let mut registry = global_registry();
@@ -980,7 +985,7 @@ fn add_child(parent_suid: SUID, name: &str, suid: SUID) -> Result<(), FsError> {
 /// Remove the entry named `name` from the directory at `parent_suid`.
 /// Returns the SUID of the entry that was removed.
 fn remove_child(parent_suid: SUID, name: &str) -> Result<SUID, FsError> {
-    let mut scratch = [0u8; DIR_CONTENT_MAX];
+    let mut scratch = alloc::vec![0u8; DIR_CONTENT_MAX];
     let existing_len = {
         let registry = global_registry();
         let parent = registry.get(&parent_suid).ok_or(FsError::NotFound)?;
@@ -993,7 +998,7 @@ fn remove_child(parent_suid: SUID, name: &str) -> Result<SUID, FsError> {
         bytes.len()
     };
 
-    let mut new_buf = [0u8; DIR_CONTENT_MAX];
+    let mut new_buf = alloc::vec![0u8; DIR_CONTENT_MAX];
     let (new_len, removed_suid) =
         remove_dir_entry(&scratch[..existing_len], name, &mut new_buf)?;
 
@@ -1035,4 +1040,37 @@ fn mint_suid() -> SUID {
     let high = (1u64 << 60) | (n & 0x0FFF_FFFF_FFFF_FFFF);
     let low = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     SUID::new(high, low)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_supports_all_git_fanout_entries() {
+        let mut existing = alloc::vec::Vec::new();
+        for index in 0..MAX_DIR_ENTRIES {
+            let name = alloc::format!("{:02x}", index);
+            let mut out = alloc::vec![0u8; DIR_CONTENT_MAX];
+            let len = insert_dir_entry(
+                &existing,
+                &name,
+                SUID::new(index as u64, index as u64),
+                &mut out,
+            )
+            .unwrap();
+            out.truncate(len);
+            existing = out;
+        }
+
+        assert_eq!(existing[0], 0);
+        assert_eq!(dir_entry_count(&existing), 256);
+        assert_eq!(DirEntries::parse(&existing).unwrap().count(), 256);
+
+        let mut out = alloc::vec![0u8; DIR_CONTENT_MAX];
+        let (len, _) = remove_dir_entry(&existing, "ff", &mut out).unwrap();
+        out.truncate(len);
+        assert_eq!(dir_entry_count(&out), 255);
+        assert_eq!(DirEntries::parse(&out).unwrap().count(), 255);
+    }
 }

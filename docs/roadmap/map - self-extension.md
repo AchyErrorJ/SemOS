@@ -140,12 +140,40 @@ that makes the boot switch physical.
 - [x] sysroot static linking works for real Rust programs: dependency search and
   enumeration, selective ar-member extraction, cross-object symbols/relocations,
   allocator shims, and host-identical SipHash-1-3-128 symbol hashing.
+- [x] on-device rlib emission and consumption: `semos-srbl` builds into a real
+  rlib on SemOS; both SemOS and the host compiler consume its metadata, and the
+  SemOS-linked consumer prints `rlib smoke: PASS`. The encoder now writes real
+  ODHT def-path maps and repeated-span offsets. `tools/run-rlib-qemu.sh` passes.
 - [ ] on-device rustc compiles `kernel-core` to a `.rlib` on the machine
 - [ ] full kernel image rebuilt on-device from its own source tree
 - [x] deterministic host builds: two independent clean target directories produce
   byte-identical ELF and normalized GPT image hashes; clean builds took 51 and
   52 seconds. The normalized image boots to the SemOS shell.
 - [ ] rebuilt image byte-reproducible vs the host-built one (or diff understood)
+
+**Build-harness checkpoint (2026-12-13):** `tools/make-kernel-core-plan.py`
+captures a clean Cargo build plan for 58 non-sysroot crates, emits a 16.5 MB
+source archive, and generates strict `sem-sh -f` commands. Serial curve25519
+avoids the only host proc-macro; build-script cfg flags and generated files are
+preserved. `sem-sh` now supports strict script files and `env KEY=VALUE`.
+The kernel object heap is 128 MiB for this workload.
+
+Resolved failures with evidence:
+- SemFS stopped the 275-file import at registry capacity and then at 64 Git
+  fanout directories. The registry now grows on demand and directories support
+  all 256 prefixes; source import and the on-box commit pass.
+- On-box rlibs initially failed `ModChild` symbol decoding. Real ODHT maps and
+  repeated-span offsets fixed the encoder; the SemOS consumer prints
+  `rlib smoke: PASS`, and the host consumes the same rlib.
+- Dependency builds lacked unqualified core macros (`write!`, `assert_eq!`, etc.).
+  The compiler's standard-library injection now adds `#[macro_use]` to core,
+  which passes the macro smoke and original Rust-2015 `hash32` without source
+  patches or edition changes.
+- The first complete host attempt reached `polyval` (37/58) and failed GNU
+  assembly because Cranelift emitted `pclmulqdq xmm0, xmm1, 0` without the
+  required immediate prefix. The template now emits `$0`-style immediates and
+  the compiler builds, but **the full host plan has not been rerun since that
+  fix**. No on-box `kernel-core` build is claimed yet.
 
 ### M22b — A/B boot slots + watchdog rollback — MACHINERY DONE 2026-09-08 (QEMU)
 The non-negotiable safety net — a self-modifying OS *will* produce a broken kernel.
@@ -179,6 +207,10 @@ A self-rebuilt kernel is the ultimate "tool the agent made" — same deny-by-def
   batched fast-forward-only push. QEMU two-boot PASS: offline commit queues,
   second commit pushes six objects in 1032 ms, history and `outgoing 0` persist;
   host `git fsck` and `git log` are clean. `tools/run-git-qemu.sh` is the harness.
+- [x] On-box source import: all 275 files in the kernel source archive pass
+  SHA-256 verification and commit as `d2839219676159f99f5fbcc7ef2d1117f07cd744`.
+  The object registry grows on demand and directories support all 256 Git fanout
+  prefixes; `tools/run-source-qemu.sh` passes.
 - [x] P15 native commit/push and bare-mirror verification: commit `2ac06784`,
   three objects in 354 ms, `outgoing 0`, clean host `git fsck`, expected file
   contents visible through real `git log`/`cat-file`.
