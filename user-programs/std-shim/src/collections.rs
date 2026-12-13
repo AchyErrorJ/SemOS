@@ -10,4 +10,5 @@
 //! [`VecDeque`] just re-exports from `alloc`.
 
 pub use core_alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+pub use foldhash::fast::RandomState as DefaultHashBuilder;
 pub use hashbrown::{HashMap, HashSet};

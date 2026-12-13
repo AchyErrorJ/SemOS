@@ -600,3 +600,4 @@ impl<T> Drop for RwLockWriteGuard<'_, T> {
         futex_wake_all(&self.lock.state);
     }
 }
+

@@ -631,6 +631,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static NET_LISTEN_TEST_ELF: &[u8] = include_bytes!(
         "../../user-programs/net-listen-test/target/x86_64-unknown-none/release/net-listen-test"
     );
+    // std-net follow-up: HashMap / create_dir_all / Arc / thread surface.
+    static STD_COLLECTIONS_TEST_ELF: &[u8] = include_bytes!(
+        "../../user-programs/std-collections-test/target/x86_64-unknown-none/release/std-collections-test"
+    );
     // M14 user/app framebuffer surface validation: draws a rectangle via
     // SYS_FB_BLIT without touching the kernel framebuffer directly.
     static FB_DEMO_ELF: &[u8] = include_bytes!(
@@ -766,6 +770,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             println!("    Registered spawn-demo.elf ({} bytes, semos-std M25 process::Command demo)", SPAWN_DEMO_ELF.len());
         } else {
             println!("    [WARN] failed to register spawn-demo.elf");
+        }
+        if fs.add("std-collections-test.elf", kernel_core::fs::ramfs::FileType::Executable, STD_COLLECTIONS_TEST_ELF) {
+            println!("    Registered std-collections-test.elf ({} bytes)", STD_COLLECTIONS_TEST_ELF.len());
         }
         if fs.add("net-listen-test.elf", kernel_core::fs::ramfs::FileType::Executable, NET_LISTEN_TEST_ELF) {
             println!("    Registered net-listen-test.elf ({} bytes, std-net listener+UDP)", NET_LISTEN_TEST_ELF.len());
@@ -1288,6 +1295,14 @@ fn init_loader_task() {
         match crate::context::spawn_task("netlisten-test", netlisten_test_task) {
             Some(slot) => println!("[netlisten-test] feeder task in slot {}", slot),
             None => println!("[netlisten-test] could not spawn feeder task"),
+        }
+    }
+
+    #[cfg(feature = "std-collections-test")]
+    {
+        match crate::context::spawn_task("std-collections-test", std_collections_test_task) {
+            Some(slot) => println!("[std-collections-test] feeder task in slot {}", slot),
+            None => println!("[std-collections-test] could not spawn feeder task"),
         }
     }
 
@@ -2041,6 +2056,24 @@ fn hub_test_task() {
 /// `--features netlisten-test` feeder: spawn the std-net acceptance guest
 /// (TcpListener + UdpSocket) at tier 1, so the Ring-3 network gate allows
 /// its sockets. Parks forever at the end.
+#[cfg(feature = "std-collections-test")]
+fn std_collections_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::*};
+    let _ = dispatch(SYS_SLEEP, 8 * 62, 0, 0, 0);
+    let path = "/bin/std-collections-test.elf";
+    let pid = dispatch(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64, 1, 0);
+    if pid == u64::MAX {
+        println!("[std-collections-test] spawn FAILED");
+    } else {
+        println!("[std-collections-test] spawned pid {}", pid);
+        let code = dispatch(SYS_WAIT, pid, 0, 0, 0);
+        println!("[std-collections-test] guest exited code={:#x}", code);
+    }
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
 #[cfg(feature = "netlisten-test")]
 fn netlisten_test_task() {
     use kernel_core::syscall::{dispatch, numbers::*};

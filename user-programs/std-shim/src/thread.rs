@@ -412,3 +412,29 @@ macro_rules! scoped_thread_local {
             $crate::thread::ScopedKey::new();
     };
 }
+
+/// Yield the CPU to the scheduler (SYS_YIELD). Returns immediately —
+/// other ready tasks run before this one is picked again.
+pub fn yield_now() {
+    unsafe {
+        let _ = syscall1(crate::arch::SYS_YIELD, 0);
+    }
+}
+
+/// Number of CPUs available to run threads on. v1 reports 1: the current
+/// scheduler is single-core, so `available_parallelism` is honest rather
+/// than aspirational. (std returns NonZeroUsize; use `.get()`.)
+pub fn available_parallelism() -> core::num::NonZeroUsize {
+    // SAFETY: 1 is non-zero by construction.
+    unsafe { core::num::NonZeroUsize::new_unchecked(1) }
+}
+
+/// Park the current task. v1 has no unpark handle, so this sleeps a
+/// bounded interval (~1 s) and returns — documented as a sleep-with-yield,
+/// not a true indefinite park.
+pub fn park() {
+    sleep_ticks(62);
+}
+
+/// `sync::Arc` re-export — atomic reference counting for shared ownership.
+pub use core_alloc::sync::Arc;
