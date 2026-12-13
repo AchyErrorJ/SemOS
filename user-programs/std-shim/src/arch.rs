@@ -101,6 +101,16 @@ pub const SYS_SELFDEV:      u64 = 135; // (demo_n) -> 0/MAX; run self-dev demo 8
 pub const SYS_SEMOSPKG:     u64 = 142; // (op, name_ptr, name_len) -> 0/MAX; semos-pkg: 1=update 2=list 3=fetch 4=install 5=remove (list read-only; rest console only)
 pub const SYS_HUB:           u64 = 145; // (op) -> 0/MAX; smart-home hub: 1=start 2=stop (console only) 3=intents
 pub const SYS_REBUILD:      u64 = 143; // (op[,spec_ptr,spec_len]) -> 0/MAX; 1=status 2=stage 3=boot-next 4=keep 5=revert 6=stage-kernel 7=fetch <url> <tag> <sha256> (status read-only; rest console only)
+pub const SYS_TCP_LISTEN:    u64 = 156;
+pub const SYS_TCP_ACCEPT:    u64 = 157;
+pub const SYS_TCP_STREAM_READ: u64 = 158;
+pub const SYS_TCP_STREAM_WRITE: u64 = 159;
+pub const SYS_TCP_STREAM_CLOSE: u64 = 160;
+pub const SYS_TCP_LISTEN_CLOSE: u64 = 161;
+pub const SYS_UDP_BIND:      u64 = 162;
+pub const SYS_UDP_SEND_TO:   u64 = 163;
+pub const SYS_UDP_RECV_FROM: u64 = 164;
+pub const SYS_UDP_CLOSE:     u64 = 165;
 
 /// SYS_TCP_READ/WRITE return this when the socket isn't ready yet (retry
 /// after yielding). Distinct from 0 (EOF) and u64::MAX (hard error).

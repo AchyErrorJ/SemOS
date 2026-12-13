@@ -82,6 +82,9 @@ rng-health = ["rebuild-test"]
 # `uid-test`: privilege-separation acceptance harness (PRIVILEGE_SEPARATION
 # done-when) — a kernel task drops to GUEST and probes the uid gates.
 uid-test = []
+# `netlisten-test`: std-net acceptance — spawn the listener+UDP guest at
+# tier 1. Harness: tools/run-netlisten-qemu.sh.
+netlisten-test = ["net-extra"]
 # `tui-stress-test`: headless DEMO 101 — replays a flooding agent stream
 # (huge write_file JSON, status-beat burst) through the TUI and asserts pane
 # invariants by pixel readback (the on-hardware "streams superimposed" bug).

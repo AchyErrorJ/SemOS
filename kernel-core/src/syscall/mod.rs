@@ -274,6 +274,19 @@ pub mod numbers {
     /// the tier-0 agent must be able to diagnose why the trial kernel died.
     /// Returns bytes copied, MAX-1 for a short buffer, MAX when unavailable.
     pub const SYS_PANICLOG: u64 = 146;
+    // std-net: listening TCP + UDP sockets (v1, one listener / one accepted
+    // stream / one UDP socket). Ring-3 network is a human-granted capability
+    // (same tier>=1 gate as outbound TCP).
+    pub const SYS_TCP_LISTEN:       u64 = 156; // (port) -> listener handle | MAX
+    pub const SYS_TCP_ACCEPT:       u64 = 157; // (listener_handle) -> accepted stream handle (0 = none yet) | MAX
+    pub const SYS_TCP_STREAM_READ:  u64 = 158; // (stream_handle, buf_ptr, buf_len) -> n | NET_WOULDBLOCK | 0 EOF | MAX
+    pub const SYS_TCP_STREAM_WRITE: u64 = 159; // (stream_handle, buf_ptr, buf_len) -> n | NET_WOULDBLOCK | MAX
+    pub const SYS_TCP_STREAM_CLOSE: u64 = 160; // (stream_handle) -> 0
+    pub const SYS_TCP_LISTEN_CLOSE: u64 = 161; // (listener_handle) -> 0
+    pub const SYS_UDP_BIND:         u64 = 162; // (port) -> udp handle | MAX
+    pub const SYS_UDP_SEND_TO:      u64 = 163; // (handle, ip_port_packed, ptr, len) -> n | MAX; ip_port_packed = (ipv4_be << 16) | port
+    pub const SYS_UDP_RECV_FROM:    u64 = 164; // (handle, buf_ptr, buf_len, meta_ptr) -> n (0 = none) | MAX; meta_ptr gets [ip:u32 BE][port:u16 BE][pad:u16]
+    pub const SYS_UDP_CLOSE:        u64 = 165; // (handle) -> 0
 
     /// Returned by SYS_TCP_READ / SYS_TCP_WRITE when the socket isn't ready
     /// yet (no data / tx full). Distinct from 0 (EOF on read) and u64::MAX
@@ -573,6 +586,17 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
         SYS_TCP_WRITE     => handle_tcp_write(arg0, arg1, arg2),
         SYS_TCP_CLOSE     => handle_tcp_close(arg0),
         SYS_TCP_STATE     => handle_tcp_state(arg0),
+        // std-net: listening TCP + UDP sockets (v1).
+        SYS_TCP_LISTEN       => handle_tcp_listen(arg0),
+        SYS_TCP_ACCEPT       => handle_tcp_accept(arg0),
+        SYS_TCP_STREAM_READ  => handle_tcp_stream_read(arg0, arg1, arg2),
+        SYS_TCP_STREAM_WRITE => handle_tcp_stream_write(arg0, arg1, arg2),
+        SYS_TCP_STREAM_CLOSE => handle_tcp_stream_close(arg0),
+        SYS_TCP_LISTEN_CLOSE => handle_tcp_listen_close(arg0),
+        SYS_UDP_BIND         => handle_udp_bind(arg0),
+        SYS_UDP_SEND_TO      => handle_udp_send_to(arg0, arg1, arg2, arg3),
+        SYS_UDP_RECV_FROM    => handle_udp_recv_from(arg0, arg1, arg2, arg3),
+        SYS_UDP_CLOSE        => handle_udp_close(arg0),
 
         _ => {
             crate::platform::log("[syscall] Unknown syscall: ");
@@ -4389,3 +4413,192 @@ mod tests {
     }
 }
 
+
+// ============================================================================
+// std-net: listening TCP + UDP (v1, one of each)
+// ============================================================================
+
+/// Accepted-connection storage (one at a time; the next accept replaces it
+/// only after close).
+static ACCEPTED_TCP: crate::sync::Mutex<Option<crate::net::TcpStream>> =
+    crate::sync::Mutex::new(None);
+
+/// The live listener object (owned by the syscall layer).
+static LISTENER: crate::sync::Mutex<Option<crate::net::TcpListener>> =
+    crate::sync::Mutex::new(None);
+
+/// The bound UDP socket (owned by the syscall layer).
+static UDP_SOCK: crate::sync::Mutex<Option<crate::net::UdpSocket>> =
+    crate::sync::Mutex::new(None);
+
+const LISTENER_HANDLE: u64 = 2;
+const ACCEPTED_HANDLE: u64 = 3;
+const UDP_HANDLE_ID: u64 = 4;
+
+/// std-net gate: Ring-3 network access is human-granted (tier >= 1), same
+/// rule as outbound TCP (c8cfcd2). Kernel tasks are exempt.
+fn stdnet_ring3_allowed() -> bool {
+    !(crate::scheduler::current_task_is_user() && crate::scheduler::current_task_max_tier() < 1)
+}
+
+fn handle_tcp_listen(port: u64) -> u64 {
+    if !stdnet_ring3_allowed() { return u64::MAX; }
+    if port == 0 || port > u16::MAX as u64 { return u64::MAX; }
+    match crate::net::TcpListener::bind(port as u16) {
+        Ok(listener) => {
+            *LISTENER.lock() = Some(listener);
+            crate::platform::log("[net] TCP listener bound\n");
+            LISTENER_HANDLE
+        }
+        Err(_) => u64::MAX,
+    }
+}
+
+fn handle_tcp_accept(listener: u64) -> u64 {
+    if listener != LISTENER_HANDLE { return u64::MAX; }
+    if !stdnet_ring3_allowed() { return u64::MAX; }
+    let mut accepted = ACCEPTED_TCP.lock();
+    if accepted.is_some() { return u64::MAX; } // close the previous one first
+    {
+        let mut guard = LISTENER.lock();
+        let listener = match guard.as_mut() { Some(l) => l, None => return u64::MAX };
+        crate::net::poll();
+        match listener.accept() {
+            Some(stream) => {
+                *accepted = Some(stream);
+                crate::platform::log("[net] peer accepted\n");
+                ACCEPTED_HANDLE
+            }
+            None => 0, // nothing yet — shim retries
+        }
+    }
+}
+
+fn handle_tcp_stream_read(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
+    if handle != ACCEPTED_HANDLE || buf_len == 0 { return u64::MAX; }
+    let buf = match unsafe { caller_slice_mut(buf_ptr, buf_len) } {
+        Some(b) => b,
+        None => return u64::MAX,
+    };
+    let mut accepted = ACCEPTED_TCP.lock();
+    let stream = match accepted.as_mut() { Some(s) => s, None => return u64::MAX };
+    crate::net::poll();
+    match stream.read(buf) {
+        Ok(n) if n > 0 => n as u64,
+        Ok(_) => numbers::NET_WOULDBLOCK,
+        Err(crate::net::TcpError::Eof) => 0,
+        Err(_) => u64::MAX,
+    }
+}
+
+fn handle_tcp_stream_write(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
+    if handle != ACCEPTED_HANDLE || buf_len == 0 { return u64::MAX; }
+    let buf = match unsafe { read_caller_slice(buf_ptr, buf_len) } {
+        Some(b) => b,
+        None => return u64::MAX,
+    };
+    let mut accepted = ACCEPTED_TCP.lock();
+    let stream = match accepted.as_mut() { Some(s) => s, None => return u64::MAX };
+    let r = match stream.write(buf) {
+        Ok(n) if n > 0 => n as u64,
+        Ok(_) => numbers::NET_WOULDBLOCK,
+        Err(_) => u64::MAX,
+    };
+    crate::net::poll();
+    r
+}
+
+fn handle_tcp_stream_close(handle: u64) -> u64 {
+    if handle != ACCEPTED_HANDLE { return u64::MAX; }
+    {
+        let mut accepted = ACCEPTED_TCP.lock();
+        if let Some(mut stream) = accepted.take() {
+            stream.close();
+            for _ in 0..8 { crate::net::poll(); }
+            stream.release();
+        }
+    }
+    0
+}
+
+fn handle_tcp_listen_close(handle: u64) -> u64 {
+    if handle != LISTENER_HANDLE { return u64::MAX; }
+    if let Some(listener) = LISTENER.lock().take() {
+        listener.close();
+    }
+    0
+}
+
+fn handle_udp_bind(port: u64) -> u64 {
+    if !stdnet_ring3_allowed() { return u64::MAX; }
+    if port == 0 || port > u16::MAX as u64 { return u64::MAX; }
+    match crate::net::UdpSocket::bind(port as u16) {
+        Ok(sock) => {
+            *UDP_SOCK.lock() = Some(sock);
+            UDP_HANDLE_ID
+        }
+        Err(_) => u64::MAX,
+    }
+}
+
+fn handle_udp_send_to(handle: u64, ip_port: u64, buf_ptr: u64, buf_len: u64) -> u64 {
+    if handle != UDP_HANDLE_ID || buf_len == 0 { return u64::MAX; }
+    if !stdnet_ring3_allowed() { return u64::MAX; }
+    let buf = match unsafe { read_caller_slice(buf_ptr, buf_len) } {
+        Some(b) => b,
+        None => return u64::MAX,
+    };
+    let ip = crate::net::Ipv4Address::new(
+        (ip_port >> 40) as u8, (ip_port >> 32) as u8,
+        (ip_port >> 24) as u8, (ip_port >> 16) as u8,
+    );
+    let port = (ip_port & 0xFFFF) as u16;
+    let n = {
+        let mut guard = UDP_SOCK.lock();
+        match guard.as_mut() {
+            Some(sock) => sock.send_to(ip, port, buf),
+            None => return u64::MAX,
+        }
+    };
+    n as u64
+}
+
+fn handle_udp_recv_from(handle: u64, buf_ptr: u64, buf_len: u64, meta_ptr: u64) -> u64 {
+    if handle != UDP_HANDLE_ID || buf_len == 0 { return u64::MAX; }
+    let buf = match unsafe { caller_slice_mut(buf_ptr, buf_len) } {
+        Some(b) => b,
+        None => return u64::MAX,
+    };
+    crate::net::poll();
+    let r = {
+        let mut guard = UDP_SOCK.lock();
+        match guard.as_mut() {
+            Some(sock) => sock.recv_from(buf),
+            None => return u64::MAX,
+        }
+    };
+    match r {
+        Some((n, ep)) => {
+            let [a, b, c, d] = match ep.addr {
+                smoltcp::wire::IpAddress::Ipv4(ip) => ip.0,
+                _ => return u64::MAX,
+            };
+            let packed = ((a as u64) << 40) | ((b as u64) << 32)
+                | ((c as u64) << 24) | ((d as u64) << 16) | (ep.port as u64);
+            let meta = packed.to_le_bytes();
+            if !unsafe { write_to_caller(meta_ptr, &meta) } {
+                return u64::MAX;
+            }
+            n as u64
+        }
+        None => 0,
+    }
+}
+
+fn handle_udp_close(handle: u64) -> u64 {
+    if handle != UDP_HANDLE_ID { return u64::MAX; }
+    if let Some(sock) = UDP_SOCK.lock().take() {
+        sock.close();
+    }
+    0
+}

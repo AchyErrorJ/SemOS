@@ -627,6 +627,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static NET_DEMO_ELF: &[u8] = include_bytes!(
         "../../user-programs/net-demo/target/x86_64-unknown-none/release/net-demo"
     );
+    // std-net: TcpListener + UdpSocket acceptance guest (spawn at tier 1).
+    static NET_LISTEN_TEST_ELF: &[u8] = include_bytes!(
+        "../../user-programs/net-listen-test/target/x86_64-unknown-none/release/net-listen-test"
+    );
     // M14 user/app framebuffer surface validation: draws a rectangle via
     // SYS_FB_BLIT without touching the kernel framebuffer directly.
     static FB_DEMO_ELF: &[u8] = include_bytes!(
@@ -762,6 +766,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             println!("    Registered spawn-demo.elf ({} bytes, semos-std M25 process::Command demo)", SPAWN_DEMO_ELF.len());
         } else {
             println!("    [WARN] failed to register spawn-demo.elf");
+        }
+        if fs.add("net-listen-test.elf", kernel_core::fs::ramfs::FileType::Executable, NET_LISTEN_TEST_ELF) {
+            println!("    Registered net-listen-test.elf ({} bytes, std-net listener+UDP)", NET_LISTEN_TEST_ELF.len());
         }
         if fs.add("net-demo.elf", kernel_core::fs::ramfs::FileType::Executable, NET_DEMO_ELF) {
             println!("    Registered net-demo.elf ({} bytes, semos-std M25 std::net demo)", NET_DEMO_ELF.len());
@@ -1270,6 +1277,17 @@ fn init_loader_task() {
         match crate::context::spawn_task("alloc-test", alloc_test_task) {
             Some(slot) => println!("[alloc-test] feeder task in slot {}", slot),
             None => println!("[alloc-test] could not spawn feeder task"),
+        }
+    }
+
+    // `--features netlisten-test`: std-net acceptance — spawn the listener+
+    // UDP guest at tier 1 (the Ring-3 network gate). The harness's host
+    // driver connects through slirp hostfwd and drives both protocols.
+    #[cfg(feature = "netlisten-test")]
+    {
+        match crate::context::spawn_task("netlisten-test", netlisten_test_task) {
+            Some(slot) => println!("[netlisten-test] feeder task in slot {}", slot),
+            None => println!("[netlisten-test] could not spawn feeder task"),
         }
     }
 
@@ -2014,6 +2032,28 @@ fn hub_test_task() {
             tty::input_push(b);
         }
         println!("[hub-test] boot2: hub started with journaled vocabulary");
+    }
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
+/// `--features netlisten-test` feeder: spawn the std-net acceptance guest
+/// (TcpListener + UdpSocket) at tier 1, so the Ring-3 network gate allows
+/// its sockets. Parks forever at the end.
+#[cfg(feature = "netlisten-test")]
+fn netlisten_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::*};
+    // Let the network finish DHCP and the shell come up.
+    let _ = dispatch(SYS_SLEEP, 8 * 62, 0, 0, 0);
+    let path = "/bin/net-listen-test.elf";
+    let pid = dispatch(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64, 1, 0);
+    if pid == u64::MAX {
+        println!("[netlisten-test] spawn FAILED");
+    } else {
+        println!("[netlisten-test] spawned pid {} (tier 1)", pid);
+        let code = dispatch(SYS_WAIT, pid, 0, 0, 0);
+        println!("[netlisten-test] guest exited code={:#x}", code);
     }
     loop {
         let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);

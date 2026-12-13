@@ -1,0 +1,20 @@
+[package]
+name = "net-listen-test"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[[bin]]
+name = "net-listen-test"
+path = "src/main.rs"
+
+[dependencies]
+semos-std = { path = "../std-shim" }
+
+[profile.release]
+panic = "abort"
+opt-level = 0
+lto = true
+strip = true
+codegen-units = 1
