@@ -45,7 +45,7 @@ pub mod wireguard;
 pub use http::{chunked_complete, decode_chunked, is_chunked, ChunkedError};
 
 pub use state::{init, init_with_ipconfig, poll, is_initialized, start_dhcp, status, NetStatus};
-pub use tcp::{TcpStream, TcpError};
+pub use tcp::{TcpListener, TcpStream, TcpError, UdpSocket};
 pub use dns::resolve;
 
 // Re-export smoltcp address / state types the user-facing demos need,

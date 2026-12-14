@@ -112,7 +112,12 @@ impl Read for TcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         for _ in 0..NET_RETRY_BUDGET {
             let r = unsafe {
-                syscall3(SYS_TCP_READ, self.fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+                if self.fd == 3 {
+                    syscall3(crate::arch::SYS_TCP_STREAM_READ, self.fd,
+                             buf.as_mut_ptr() as u64, buf.len() as u64)
+                } else {
+                    syscall3(SYS_TCP_READ, self.fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+                }
             };
             if r == u64::MAX {
                 return Err(io::Error::other());
@@ -131,7 +136,12 @@ impl Write for TcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         for _ in 0..NET_RETRY_BUDGET {
             let r = unsafe {
-                syscall3(SYS_TCP_WRITE, self.fd, buf.as_ptr() as u64, buf.len() as u64)
+                if self.fd == 3 {
+                    syscall3(crate::arch::SYS_TCP_STREAM_WRITE, self.fd,
+                             buf.as_ptr() as u64, buf.len() as u64)
+                } else {
+                    syscall3(SYS_TCP_WRITE, self.fd, buf.as_ptr() as u64, buf.len() as u64)
+                }
             };
             if r == u64::MAX {
                 return Err(io::Error::other());
@@ -149,7 +159,129 @@ impl Write for TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         unsafe {
-            let _ = syscall1(SYS_TCP_CLOSE, self.fd);
+            if self.fd == 3 {
+                let _ = syscall1(crate::arch::SYS_TCP_STREAM_CLOSE, self.fd);
+            } else {
+                let _ = syscall1(SYS_TCP_CLOSE, self.fd);
+            }
         }
     }
 }
+
+// ============================================================================
+// std-net: TcpListener + UdpSocket (v1, one of each)
+// ============================================================================
+//
+// The listener/accepted-stream handles are distinct kernel objects from the
+// outbound `TcpStream` (fd 1). Accepted streams use the STREAM_* syscalls;
+// the outbound path is unchanged. v1 accepts one peer per bind (re-bind to
+// listen again).
+
+/// A listening TCP socket. `bind(port)` then `accept()` → a `TcpStream`.
+pub struct TcpListener {
+    handle: u64,
+}
+
+impl TcpListener {
+    /// Listen on a local port (0.0.0.0 is implied — v1 has no per-address bind).
+    pub fn bind(port: u16) -> io::Result<TcpListener> {
+        let h = unsafe { syscall1(crate::arch::SYS_TCP_LISTEN, port as u64) };
+        if h == u64::MAX {
+            return Err(io::Error::other());
+        }
+        Ok(TcpListener { handle: h })
+    }
+
+    /// Block until a peer connects; returns the accepted stream (which
+    /// implements `io::{Read, Write}` like an outbound `TcpStream`).
+    pub fn accept(&self) -> io::Result<TcpStream> {
+        for _ in 0..NET_RETRY_BUDGET {
+            let h = unsafe { syscall1(crate::arch::SYS_TCP_ACCEPT, self.handle) };
+            if h == u64::MAX {
+                return Err(io::Error::other());
+            }
+            if h != 0 {
+                return Ok(TcpStream { fd: h });
+            }
+            yield_tick();
+        }
+        Err(io::Error::other()) // accept timed out
+    }
+
+    /// Close the listening socket (before any accept).
+    pub fn close(self) {
+        unsafe {
+            let _ = syscall1(crate::arch::SYS_TCP_LISTEN_CLOSE, self.handle);
+        }
+    }
+}
+
+/// A bound UDP socket. Datagram semantics (fire-and-forget, loss-tolerant).
+pub struct UdpSocket {
+    handle: u64,
+}
+
+impl UdpSocket {
+    /// Bind to a local port.
+    pub fn bind(port: u16) -> io::Result<UdpSocket> {
+        let h = unsafe { syscall1(crate::arch::SYS_UDP_BIND, port as u64) };
+        if h == u64::MAX {
+            return Err(io::Error::other());
+        }
+        Ok(UdpSocket { handle: h })
+    }
+
+    /// Send one datagram to `ip:port`. Returns bytes queued (0 on failure).
+    pub fn send_to(&mut self, ip: Ipv4Addr, port: u16, bytes: &[u8]) -> io::Result<usize> {
+        let packed = (ip.to_be_u32() << 16) | (port as u64);
+        let r = unsafe {
+            crate::arch::syscall4(
+                crate::arch::SYS_UDP_SEND_TO,
+                self.handle,
+                packed,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+            )
+        };
+        if r == u64::MAX {
+            return Err(io::Error::other());
+        }
+        Ok(r as usize)
+    }
+
+    /// Non-blocking receive: Ok((n, peer_ip, peer_port)) when a datagram is
+    /// queued, or Err on timeout. Polls the kernel with the usual budget.
+    pub fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, Ipv4Addr, u16)> {
+        let mut meta = [0u8; 8];
+        for _ in 0..NET_RETRY_BUDGET {
+            let r = unsafe {
+                crate::arch::syscall4(
+                    crate::arch::SYS_UDP_RECV_FROM,
+                    self.handle,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                    meta.as_mut_ptr() as u64,
+                )
+            };
+            if r == u64::MAX {
+                return Err(io::Error::other());
+            }
+            if r != 0 {
+                let packed = u64::from_le_bytes(meta);
+                let ip = Ipv4Addr::from_be_u32(packed >> 16);
+                let port = (packed & 0xFFFF) as u16;
+                return Ok((r as usize, ip, port));
+            }
+            yield_tick();
+        }
+        Err(io::Error::other()) // no datagram within budget
+    }
+
+    /// Close the socket and free the slot for the next bind.
+    pub fn close(self) {
+        unsafe {
+            let _ = syscall1(crate::arch::SYS_UDP_CLOSE, self.handle);
+        }
+    }
+}
+

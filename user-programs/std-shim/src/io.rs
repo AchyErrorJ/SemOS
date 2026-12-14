@@ -383,3 +383,55 @@ macro_rules! eprintln {
 macro_rules! eprint {
     ($($arg:tt)*) => {{ $crate::print!($($arg)*); }};
 }
+
+/// Buffered reader with `read_line` / `lines` — the text-processing
+/// conveniences most `std::io::BufRead` users expect.
+pub struct BufReader<R> {
+    inner: R,
+}
+
+impl<R: Read> BufReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner }
+    }
+
+    /// Read one line INCLUDING the trailing '\n' (if present). Returns 0
+    /// only at EOF with no bytes read.
+    pub fn read_line(&mut self, out: &mut String) -> crate::io::Result<usize> {
+        let mut total = 0;
+        let mut byte = [0u8; 1];
+        loop {
+            let n = self.inner.read(&mut byte)?;
+            if n == 0 {
+                return Ok(total);
+            }
+            total += 1;
+            out.push(byte[0] as char);
+            if byte[0] == b'\n' {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// Iterate the input as lines WITHOUT the trailing newlines.
+    pub fn lines(self) -> Lines<R> {
+        Lines { reader: self }
+    }
+}
+
+pub struct Lines<R> {
+    reader: BufReader<R>,
+}
+
+impl<R: Read> Iterator for Lines<R> {
+    type Item = crate::io::Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut s = String::new();
+        match self.reader.read_line(&mut s) {
+            Ok(0) => None,
+            Ok(_) => Some(Ok(String::from(s.trim_end_matches(&['\r', '\n'][..])))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+}

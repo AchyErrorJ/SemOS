@@ -6,11 +6,14 @@
 //! PROCESS_TABLE Zombie path doesn't fire for Ring-3 children — see the
 //! SYS_WAIT note in `kernel-core/src/syscall/mod.rs`).
 //!
-//! Not yet: piped stdio (`Stdio`, captured `Output.stdout/stderr`) — that
-//! needs the TTY/pipe work in Phase 13. `output()` is therefore omitted;
-//! use `status()` / `spawn()` + `Child::wait()`.
+//! `output()` is implemented (spawn with the child's stdout captured into
+//! a pipe, wait, return bytes): the spawn-and-capture pattern. stderr is
+//! NOT captured (stays on the parent's fd 2).
 
-use crate::arch::{SYS_EXIT, SYS_SPAWN, SYS_WAIT, syscall1, syscall4};
+use crate::arch::{
+    SYS_EXIT, SYS_READ, SYS_SPAWN, SYS_WAIT, NET_WOULDBLOCK,
+    syscall1, syscall2, syscall3, syscall4,
+};
 use crate::io;
 use core_alloc::string::String;
 use core_alloc::vec::Vec;
@@ -189,5 +192,66 @@ impl Command {
     pub fn status(&mut self) -> io::Result<ExitStatus> {
         let mut child = self.spawn()?;
         child.wait()
+    }
+}
+
+/// Captured output of a finished child: status + bytes from its stdout.
+/// v1: stderr is NOT captured (it stays on the parent's fd 2).
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Command {
+    /// Spawn with the child's stdout captured into a pipe, wait for exit,
+    /// and return everything the child printed. This is the spawn-and-
+    /// capture pattern most tools expect from `std::process::Command`.
+    pub fn output(&mut self) -> io::Result<Output> {
+        // Create the capture pipe and wire our own fd 1 into its write end
+        // BEFORE spawning (the child inherits the parent's fd table).
+        let mut fds = [0u64; 2];
+        let r = unsafe { syscall1(crate::arch::SYS_PIPE, fds.as_mut_ptr() as u64) };
+        if r != 0 {
+            return Err(io::Error::other());
+        }
+        let (pipe_r, pipe_w) = (fds[0], fds[1]);
+        let saved_out = unsafe { syscall1(crate::arch::SYS_DUP, 1) };
+        unsafe {
+            syscall2(crate::arch::SYS_DUP2, pipe_w, 1);
+        }
+        let spawned = self.spawn();
+        // Restore our stdout immediately, then close our copy of the write
+        // end so the pipe can reach EOF once the child exits.
+        unsafe {
+            syscall2(crate::arch::SYS_DUP2, saved_out, 1);
+            syscall1(crate::arch::SYS_CLOSE, pipe_w);
+        }
+        let mut child = spawned?;
+
+        // Drain until true EOF (all writers closed), yielding while the
+        // child is still running.
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let n = unsafe {
+                syscall3(crate::arch::SYS_READ, pipe_r, buf.as_mut_ptr() as u64, buf.len() as u64)
+            };
+            if n == 0 || n == u64::MAX {
+                break;
+            }
+            if n == crate::arch::NET_WOULDBLOCK {
+                unsafe {
+                    let _ = syscall1(crate::arch::SYS_SLEEP, 1);
+                }
+                continue;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        unsafe {
+            let _ = syscall1(crate::arch::SYS_CLOSE, pipe_r);
+        }
+        let status = child.wait()?;
+        Ok(Output { status, stdout: out, stderr: Vec::new() })
     }
 }

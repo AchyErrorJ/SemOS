@@ -30,7 +30,7 @@
 //!   for the next request.
 
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::tcp;
+use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
 // ============================================================================
@@ -108,6 +108,88 @@ pub enum TcpError {
 pub struct TcpStream {
     handle: SocketHandle,
 }
+
+// ============================================================================
+// TcpListener (v1: one listener + one accepted connection at a time)
+// ============================================================================
+//
+// smoltcp's tcp::Socket supports listen→established on the same socket, so
+// accept() hands the listening socket's handle to a TcpStream. The listener
+// has its OWN static buffers (the outbound TcpStream keeps its own).
+
+static mut LISTEN_RX_BUF: [u8; TCP_RX_SIZE] = [0; TCP_RX_SIZE];
+static mut LISTEN_TX_BUF: [u8; TCP_TX_SIZE] = [0; TCP_TX_SIZE];
+static mut LISTENER_HANDLE: Option<SocketHandle> = None;
+
+/// A listening socket. bind() starts listening; accept() yields a TcpStream
+/// once a peer connects (smoltcp transitions the socket to Established).
+pub struct TcpListener {
+    handle: SocketHandle,
+}
+
+impl TcpListener {
+    /// Listen on `port`. One listener at a time (v1).
+    pub fn bind(port: u16) -> Result<Self, TcpError> {
+        unsafe {
+            if LISTENER_HANDLE.is_some() {
+                return Err(TcpError::SocketBusy);
+            }
+            if !super::state::is_initialized() {
+                return Err(TcpError::NotInitialized);
+            }
+            let rx: &'static mut [u8] = &mut *core::ptr::addr_of_mut!(LISTEN_RX_BUF);
+            let tx: &'static mut [u8] = &mut *core::ptr::addr_of_mut!(LISTEN_TX_BUF);
+            let rx_buf = tcp::SocketBuffer::new(rx);
+            let tx_buf = tcp::SocketBuffer::new(tx);
+            let mut socket = tcp::Socket::new(rx_buf, tx_buf);
+            if socket.listen(IpListenEndpoint::from(port)).is_err() {
+                return Err(TcpError::ConnectFailed);
+            }
+            let sockets = match super::state::sockets_mut() {
+                Some(s) => s,
+                None => return Err(TcpError::NotInitialized),
+            };
+            let handle = sockets.add(socket);
+            LISTENER_HANDLE = Some(handle);
+            Ok(TcpListener { handle })
+        }
+    }
+
+    /// Returns Some(stream) once a peer has connected, None while still
+    /// waiting. Transfers the socket to the stream: after accept, bind
+    /// again to listen for the next peer.
+    pub fn accept(&mut self) -> Option<TcpStream> {
+        unsafe {
+            let sockets = super::state::sockets_mut()?;
+            let socket = sockets.get_mut::<tcp::Socket>(self.handle);
+            if socket.state() == tcp::State::Established {
+                let h = self.handle;
+                LISTENER_HANDLE = None; // ownership moves to the stream
+                Some(TcpStream { handle: h })
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Close the listening socket (before any accept). No-op after an
+    /// accept — the socket already moved to the accepted stream, so
+    /// get_mut would panic on a removed handle (that panic is how we
+    /// found this).
+    pub fn close(self) {
+        unsafe {
+            if LISTENER_HANDLE.is_none() {
+                return; // accepted or already closed — nothing to close
+            }
+            if let Some(sockets) = super::state::sockets_mut() {
+                sockets.get_mut::<tcp::Socket>(self.handle).close();
+            }
+            LISTENER_HANDLE = None;
+        }
+    }
+}
+
+
 
 impl TcpStream {
     /// Open a TCP connection to `(remote_ip, remote_port)`. Returns
@@ -397,5 +479,103 @@ impl embedded_io::Write for TcpStream {
         // to actually leave the device.
         for _ in 0..4 { super::state::poll(); }
         Ok(())
+    }
+}
+
+// ============================================================================
+// UdpSocket (v1: one bound socket, send_to / recv_from)
+// ============================================================================
+
+/// A bound UDP socket. Datagram semantics: no handshake, loss-tolerant.
+/// Separate static buffers from netlog's per-send socket.
+static mut UDP_RX_META: [udp::PacketMetadata; 4] = [udp::PacketMetadata::EMPTY; 4];
+static mut UDP_TX_META: [udp::PacketMetadata; 16] = [udp::PacketMetadata::EMPTY; 16];
+static mut UDP_RX_PAYLOAD: [u8; 2048] = [0; 2048];
+static mut UDP_TX_PAYLOAD: [u8; 8192] = [0; 8192];
+static mut UDP_HANDLE: Option<SocketHandle> = None;
+
+/// A bound UDP socket handle.
+pub struct UdpSocket {
+    handle: SocketHandle,
+}
+
+impl UdpSocket {
+    /// Bind to a local port. One socket at a time (v1).
+    pub fn bind(port: u16) -> Result<Self, TcpError> {
+        unsafe {
+            if UDP_HANDLE.is_some() {
+                return Err(TcpError::SocketBusy);
+            }
+            if !super::state::is_initialized() {
+                return Err(TcpError::NotInitialized);
+            }
+            let rx_meta: &'static mut [udp::PacketMetadata] =
+                &mut *core::ptr::addr_of_mut!(UDP_RX_META);
+            let tx_meta: &'static mut [udp::PacketMetadata] =
+                &mut *core::ptr::addr_of_mut!(UDP_TX_META);
+            let rx_payload: &'static mut [u8] = &mut *core::ptr::addr_of_mut!(UDP_RX_PAYLOAD);
+            let tx_payload: &'static mut [u8] = &mut *core::ptr::addr_of_mut!(UDP_TX_PAYLOAD);
+            let rx_buf = udp::PacketBuffer::new(rx_meta, rx_payload);
+            let tx_buf = udp::PacketBuffer::new(tx_meta, tx_payload);
+            let mut socket = udp::Socket::new(rx_buf, tx_buf);
+            if socket.bind(port).is_err() {
+                return Err(TcpError::ConnectFailed);
+            }
+            let sockets = match super::state::sockets_mut() {
+                Some(s) => s,
+                None => return Err(TcpError::NotInitialized),
+            };
+            let handle = sockets.add(socket);
+            UDP_HANDLE = Some(handle);
+            Ok(UdpSocket { handle })
+        }
+    }
+
+    /// Send one datagram to (dest, port). Returns bytes queued (0 on error).
+    pub fn send_to(&mut self, dest: Ipv4Address, port: u16, bytes: &[u8]) -> usize {
+        let remote = IpEndpoint::new(IpAddress::Ipv4(dest), port);
+        unsafe {
+            let sockets = match super::state::sockets_mut() {
+                Some(s) => s,
+                None => return 0,
+            };
+            if sockets
+                .get_mut::<udp::Socket>(self.handle)
+                .send_slice(bytes, remote)
+                .is_ok()
+            {
+                for _ in 0..8 {
+                    super::state::poll_locked();
+                }
+                bytes.len()
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Non-blocking receive. Returns (bytes, peer endpoint) or None if no
+    /// datagram is queued.
+    pub fn recv_from(&mut self, buf: &mut [u8]) -> Option<(usize, IpEndpoint)> {
+        unsafe {
+            let sockets = super::state::sockets_mut()?;
+            match sockets
+                .get_mut::<udp::Socket>(self.handle)
+                .recv_slice(buf)
+            {
+                Ok((n, meta)) => Some((n, meta.endpoint)),
+                Err(_) => None, // would block
+            }
+        }
+    }
+
+    /// Close the socket and free the slot for the next bind.
+    pub fn close(self) {
+        unsafe {
+            if let Some(sockets) = super::state::sockets_mut() {
+                sockets.get_mut::<udp::Socket>(self.handle).close();
+            }
+            UDP_HANDLE = None;
+        }
     }
 }

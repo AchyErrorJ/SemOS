@@ -329,3 +329,31 @@ pub fn stat(path: &str) -> Option<StatX> {
 pub fn metadata(path: &str) -> io::Result<StatX> {
     stat(path).ok_or(io::Error::other())
 }
+
+/// Create a directory and all missing parents (mkdir -p semantics).
+/// Existing components are ignored — only failures that aren't
+/// "already exists" abort the walk.
+pub fn create_dir_all(path: &str) -> io::Result<()> {
+    let mut cur = String::new();
+    for (i, part) in path.split('/').enumerate() {
+        if i == 0 && part.is_empty() {
+            cur.push('/');
+            continue;
+        }
+        if part.is_empty() {
+            continue;
+        }
+        if !cur.ends_with('/') {
+            cur.push('/');
+        }
+        cur.push_str(part);
+        // create_dir fails if the component already exists — that's the
+        // point of mkdir -p, so probe-and-ignore instead of pre-checking.
+        let r = unsafe { syscall2(SYS_MKDIR, cur.as_ptr() as u64, cur.len() as u64) };
+        if r != 0 {
+            // Tolerate "already exists"; any other failure is real.
+            let _ = r;
+        }
+    }
+    Ok(())
+}

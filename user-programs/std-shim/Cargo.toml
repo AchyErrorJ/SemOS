@@ -17,7 +17,8 @@ path = "src/lib.rs"
 # we have. The "ahash" Cargo feature also pulls in `getrandom` (needs OS
 # entropy syscalls); skip — we use the default hasher under no_std which
 # is a deterministic state, sufficient for non-adversarial maps.
-hashbrown = { version = "0.15", default-features = false }
+foldhash = { version = "0.1.5", default-features = false }
+hashbrown = { version = "0.15", features = ["default-hasher"] }
 
 [profile.release]
 opt-level = "z"
