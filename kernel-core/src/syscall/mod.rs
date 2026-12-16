@@ -1642,8 +1642,7 @@ fn handle_fwrite(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
                 crate::platform::log("[audit] DENY install-location overwrite by non-console ring-3 task (fd)\n");
                 return u64::MAX;
             }
-            // task #44: accept up to MAX_FILE_CONTENT (2 MiB); ≤256 B stays
-            // inline, larger routes through heap-Allocated via from_bytes.
+            // Small files stay inline; larger files use heap-Allocated content.
             let len = buf_len as usize;
             if len > crate::semantic::object::MAX_FILE_CONTENT { return u64::MAX; }
             if len == 0 { return 0; }
@@ -1681,17 +1680,18 @@ fn handle_fwrite(fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
                 if tmp.is_null() {
                     return u64::MAX;
                 }
-                let content = unsafe {
+                unsafe {
                     tmp.write_bytes(0, new_len);
                     if let Some(ex) = obj.content.as_bytes() {
                         core::ptr::copy_nonoverlapping(ex.as_ptr(), tmp, existing_len);
                     }
                     core::ptr::copy_nonoverlapping(data.as_ptr(), tmp.add(pos), len);
-                    let merged = core::slice::from_raw_parts(tmp, new_len);
-                    crate::semantic::object::ObjectContent::from_bytes(merged)
-                };
-                crate::memory::heap::deallocate(tmp, new_len, 8);
-                content
+                    Some(crate::semantic::object::ObjectContent::Allocated {
+                        ptr: tmp as usize,
+                        len: new_len,
+                        capacity: new_len,
+                    })
+                }
             };
             // SemFS journal (write-through): this path mutates content
             // through get_mut(), bypassing registry::insert — so append
@@ -2206,9 +2206,9 @@ pub struct SpawnArgs {
 
 /// Maximum total bytes accepted in argv_blob OR envp_blob. Bounded
 /// to keep the kernel-side scratch buffers small.
-const MAX_BLOB_BYTES: usize = 1024;
-/// Maximum items (per side). Matches the platform impl's cap.
-const MAX_BLOB_ITEMS: usize = 32;
+const MAX_BLOB_BYTES: usize = 16 * 1024;
+/// Maximum items (per side). Native compiler invocations currently peak at 118.
+const MAX_BLOB_ITEMS: usize = 128;
 
 /// Parse a `[count: u32][len: u32][bytes]...` blob into a slice of
 /// byte-slice references. Refs point into the caller-supplied blob,
@@ -4135,8 +4135,9 @@ fn handle_waitnb(pid_hint: u64) -> u64 {
 // resume race (#PF in schedule's epilogue → #DF). Short syscalls keep the
 // in-kernel, interrupts-enabled window tiny, like every other syscall.
 
-/// The single user-visible TCP fd. Nonzero so 0 can't be mistaken for it.
-const NET_FD: u64 = 3;
+/// The single user-visible outbound TCP fd. Keep this distinct from the
+/// listener (2), accepted-stream (3), and UDP (4) handles in the std-net API.
+const NET_FD: u64 = 1;
 /// Behind the kernel mutex: the TCP handlers do a `net::poll()` (which can
 /// take IRQs and, on other paths, preempt) between checking and mutating
 /// the slot — the check/set must be atomic (2026-07-17 review, P1).
@@ -4277,6 +4278,13 @@ fn handle_tcp_close(fd: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_handles_are_distinct() {
+        let mut handles = [super::NET_FD, super::LISTENER_HANDLE, super::ACCEPTED_HANDLE, super::UDP_HANDLE_ID];
+        handles.sort();
+        assert!(handles.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
     // Syscall-number uniqueness: the dispatcher matches on these constants,
     // and Rust does NOT warn when two associated-const patterns hold the
     // same value — SYS_HUB/SYS_LOGFILE both being 144 silently shadowed

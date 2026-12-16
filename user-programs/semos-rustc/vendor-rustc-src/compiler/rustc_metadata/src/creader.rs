@@ -248,7 +248,16 @@ impl CStore {
         root: &CrateRoot,
     ) -> Result<TyCtxtFeed<'tcx, CrateNum>, CrateError> {
         assert_eq!(self.metas.len(), tcx.untracked().stable_crate_ids.read().len());
+        #[cfg(target_os = "none")]
+        semos_std::println!("[metadata] intern={} id={:?}", root.name(), root.stable_crate_id());
         let num = tcx.create_crate_num(root.stable_crate_id()).map_err(|existing| {
+            #[cfg(target_os = "none")]
+            semos_std::println!(
+                "[metadata] stable-id conflict={} id={:?} existing={}",
+                root.name(),
+                root.stable_crate_id(),
+                existing
+            );
             // Check for (potential) conflicts with the local crate
             if existing == LOCAL_CRATE {
                 CrateError::SymbolConflictsCurrent(root.name())
@@ -778,6 +787,20 @@ impl CStore {
             return Err(CrateError::NonAsciiName(name));
         }
 
+        #[cfg(target_os = "none")]
+        {
+            let origin_name = match origin {
+                CrateOrigin::IndirectDependency { .. } => "indirect",
+                CrateOrigin::Injected => "injected",
+                CrateOrigin::Extern => "extern",
+            };
+            semos_std::println!(
+                "[metadata] resolve={} origin={} existing={:?}",
+                name,
+                origin_name,
+                self.existing_match(name, origin.dep().map(|d| d.hash))
+            );
+        }
         let dep_root_for_errors = origin.dep_root_for_errors();
         let dep = origin.dep();
         let hash = dep.map(|d| d.hash);
@@ -903,6 +926,14 @@ impl CStore {
         let mut crate_num_map = CrateNumMap::with_capacity(1 + deps.len());
         crate_num_map.push(krate);
         for dep in deps {
+            #[cfg(target_os = "none")]
+            semos_std::println!(
+                "[metadata] dep {} -> {} hash={} extra={}",
+                crate_root.name(),
+                dep.name,
+                dep.hash,
+                dep.extra_filename
+            );
             info!(
                 "resolving dep `{}`->`{}` hash: `{}` extra filename: `{}` private {}",
                 crate_root.name(),

@@ -20,7 +20,7 @@ def build_plan_log(skip_cargo):
         return
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(WORK)
-    env["RUSTFLAGS"] = '--cfg curve25519_dalek_backend="serial"'
+    env["RUSTFLAGS"] = '--cfg curve25519_dalek_backend="serial" --cfg polyval_force_soft'
     with LOG.open("w") as output:
         subprocess.run(
             [
@@ -127,6 +127,10 @@ def rustc_command(inv, root):
         elif arg.startswith("--emit="):
             command.append("--emit=metadata,link")
             index += 1
+        elif arg.startswith("--error-format=") or arg.startswith("--json="):
+            index += 1
+        elif arg in {"--error-format", "--json"}:
+            index += 2
         elif arg in {"--extern", "-L", "--out-dir", "--emit", "--edition", "-C", "-Z"}:
             value = args[index + 1]
             index += 2
@@ -156,6 +160,8 @@ def rustc_command(inv, root):
         else:
             command.append(arg)
             index += 1
+    if "polyval_force_soft" not in command:
+        command.extend(["--cfg", "polyval_force_soft"])
     return shlex.join(command)
 
 

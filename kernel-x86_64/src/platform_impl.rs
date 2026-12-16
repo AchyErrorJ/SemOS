@@ -11,6 +11,11 @@ use kernel_core::Platform;
 /// x86_64 platform implementation
 pub struct X86Platform;
 
+const HEAP_SIZE: usize = 1024 * 1024 * 1024;
+#[repr(C, align(16))]
+struct HeapArena([u8; HEAP_SIZE]);
+static mut HEAP_ARENA: HeapArena = HeapArena([0u8; HEAP_SIZE]);
+
 /// Return scanout to the GOP buffer (offset 0) if a flip left it on the
 /// back buffer — the console lives in buffer 0, so a crashed game must
 /// never leave the screen pointing at game pixels.
@@ -35,6 +40,10 @@ impl Platform for X86Platform {
 
     fn halt(&self) {
         x86_64::instructions::hlt();
+    }
+
+    fn heap_arena(&self) -> Option<(*mut u8, usize)> {
+        Some((&raw mut HEAP_ARENA as *mut u8, HEAP_SIZE))
     }
 
     fn stdin_read(&self, buf: &mut [u8]) -> usize {
@@ -90,12 +99,10 @@ impl Platform for X86Platform {
         // empty layout is 24 bytes (argc + argv-NULL + envp-NULL), well
         // inside the top stack page. M25 #51 (argv parsing) depends on
         // this guarantee.
-        // Cap individual lengths so a runaway request can't trash the
-        // whole page. The whole layout has to fit comfortably under the
-        // 4 KiB top stack page; bound by sane-defaults rather than try
-        // to be precise.
-        const MAX_ITEMS: usize = 32;
-        const MAX_STR_BYTES: usize = 256;
+        // Bound native compiler invocations without allowing unbounded input.
+        const MAX_ITEMS: usize = 128;
+        const MAX_STR_BYTES: usize = 8192;
+        const MAX_LAYOUT_BYTES: usize = 16 * 1024;
         if argv.len() > MAX_ITEMS || envp.len() > MAX_ITEMS { return None; }
         for s in argv.iter().chain(envp.iter()) {
             if s.len() > MAX_STR_BYTES { return None; }
@@ -113,13 +120,13 @@ impl Platform for X86Platform {
 
         // Total layout, with 16-byte alignment slop.
         let total = str_bytes + ptr_bytes + 16;
-        if total > 4096 { return None; }
+        if total > MAX_LAYOUT_BYTES { return None; }
 
         // Step 3: assemble the layout in a kernel-side scratch buffer,
         // then page-translate the top of the new user stack and copy
         // it across. Doing it in two halves (build + copy) keeps the
         // logic clear and lets us bail before any writes.
-        let mut scratch = [0u8; 4096];
+        let mut scratch = [0u8; MAX_LAYOUT_BYTES];
         // Pack into scratch starting from the END (the bytes we want
         // at the highest addresses come first in our buffer-from-end
         // perspective).

@@ -1,8 +1,9 @@
 //! sem-sh — Semantic OS native shell (M20).
 //!
 //! A small Rust shell built on `semos-std`. No bash compatibility — just what
-//! the kernel's self-development loop needs. Two modes:
+//! the kernel's self-development loop needs. Three modes:
 //!   - `sem-sh -c "cmd; cmd"` runs a script string and exits (used by tests).
+//!   - `sem-sh -f FILE` runs a script file and stops on the first error.
 //!   - `sem-sh` with no args runs an interactive REPL, reading cooked lines
 //!     from stdin (the M19 TTY line discipline) — usable on metal.
 //!
@@ -273,7 +274,7 @@ fn tokenize(line: &str) -> Vec<String> {
 fn is_builtin(name: &str) -> bool {
     matches!(
         name,
-        "echo" | "pwd" | "cd" | "exit" | "true" | "false" | "cat" | "ls" | "which" | "env"
+        "echo" | "pwd" | "cd" | "exit" | "true" | "false" | "cat" | "cp" | "ls" | "which" | "env"
             | "grep" | "ps" | "free" | "uptime" | "ask" | "fetch" | "source" | "help" | "agent" | "edit"
             | "fbinfo" | "brightness" | "modeset" | "usbinfo" | "usbenum" | "netinfo" | "netlog" | "log" | "paniclog" | "flash-sysroot" | "wifi"
             | "vouch" | "unvouch" | "vouches" | "sleep" | "demos" | "selfdev" | "semos" | "rebuild" | "hub" | "pair" | "paired" | "unpair"
@@ -539,7 +540,11 @@ fn tar_size(field: &[u8]) -> Result<usize, String> {
 }
 
 fn source_path(name: &str) -> Result<String, String> {
-    if name.starts_with('/') || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+    let name = name.trim_end_matches('/');
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    {
         return Err(format!("unsafe source archive path: {}", name));
     }
     if name == ".git" || name.starts_with(".git/") || name.contains("/.git/") {
@@ -608,7 +613,7 @@ fn extract_source(mut stream: SourceStream) -> Result<(usize, [u8; 32], usize), 
             name = format!("{}/{}", prefix, name);
         }
         if kind == 0 || kind == b'0' {
-            if size > 2 * 1024 * 1024 {
+            if size > 192 * 1024 * 1024 {
                 return Err(format!("source file exceeds the SemFS limit: {}", name));
             }
             let path = source_path(&name)?;
@@ -1079,6 +1084,19 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             }
             status
         }
+        "cp" => {
+            if argv.len() != 3 {
+                println!("sem-sh: cp: usage: cp SOURCE DEST");
+                return 2;
+            }
+            match fs::read(&argv[1]).and_then(|bytes| fs::write(&argv[2], &bytes)) {
+                Ok(()) => 0,
+                Err(_) => {
+                    println!("sem-sh: cp: cannot copy {} to {}", argv[1], argv[2]);
+                    1
+                }
+            }
+        }
         "grep" => {
             // grep PATTERN [file...] — files given: scan each; no files: filter
             // stdin (so `cmd | grep x` works). Substring match, prints matches.
@@ -1220,8 +1238,16 @@ fn dispatch_argv(argv: &[String]) -> i32 {
         "source" => {
             if argv.len() == 4 && argv[1] == "fetch" {
                 do_source_fetch(&argv[2], &argv[3])
+            } else if argv.len() == 3 && argv[1] == "run" {
+                match fs::read(&argv[2]) {
+                    Ok(bytes) => run_script_strict(&String::from_utf8_lossy(&bytes)),
+                    Err(_) => {
+                        println!("source: cannot read script {}", argv[2]);
+                        1
+                    }
+                }
             } else {
-                println!("source: usage: source fetch <http-url> <sha256-prefix>");
+                println!("source: usage: source fetch <http-url> <sha256-prefix> | source run FILE");
                 2
             }
         }
@@ -1328,6 +1354,7 @@ fn dispatch_argv(argv: &[String]) -> i32 {
             println!("  pwd / cd [DIR]      working directory");
             println!("  ls [DIR]            list a directory");
             println!("  cat FILE...         print files");
+            println!("  cp SOURCE DEST      copy a file");
             println!("  which NAME...       locate a command");
             println!("  env KEY...          print env vars");
             println!("  grep PATTERN [FILE] filter lines (also: cmd | grep PAT)");

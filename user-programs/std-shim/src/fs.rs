@@ -9,7 +9,7 @@
 //! - FWRITE is positional and preserves bytes beyond the written range.
 //!   `File::create` / `fs::write` issue TRUNCATE first for whole-file replace;
 //!   append mode is still not faithful.
-//! - Content cap is MAX_FILE_CONTENT (2 MiB) per file.
+//! - Content is bounded by the kernel's MAX_FILE_CONTENT limit.
 
 use core_alloc::string::String;
 use core_alloc::vec::Vec;
@@ -93,6 +93,8 @@ impl OpenOptions {
     pub fn create_new(&mut self, v: bool) -> &mut Self { self.create_new = v; self }
 
     pub fn open(&self, path: &str) -> io::Result<File> {
+        let normalized = crate::path::Path::new(path).canonicalize_lexical();
+        let path = normalized.as_str();
         let mut flags = 0u64;
         if self.create || self.create_new {
             flags |= open_flags::CREATE;

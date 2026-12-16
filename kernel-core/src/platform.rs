@@ -34,6 +34,10 @@ pub trait Platform: Send + Sync + 'static {
     /// Returns true if the frame was successfully freed.
     fn free_frame(&self, _addr: u64) -> bool { false }
 
+    /// Return the statically allocated kernel heap arena. The platform owns
+    /// the storage so the architecture-independent kernel-core rlib stays small.
+    fn heap_arena(&self) -> Option<(*mut u8, usize)> { None }
+
     // --- Process address space management ---
 
     /// Create a new user address space restricted to the given security tier.

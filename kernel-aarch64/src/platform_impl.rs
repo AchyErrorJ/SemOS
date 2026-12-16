@@ -9,6 +9,11 @@ use kernel_core::Platform;
 /// aarch64 platform singleton.
 pub struct Aarch64Platform;
 
+const HEAP_SIZE: usize = 128 * 1024 * 1024;
+#[repr(C, align(16))]
+struct HeapArena([u8; HEAP_SIZE]);
+static mut HEAP_ARENA: HeapArena = HeapArena([0u8; HEAP_SIZE]);
+
 impl Platform for Aarch64Platform {
     fn serial_write(&self, s: &str) {
         crate::serial::uart_str(s);
@@ -20,6 +25,10 @@ impl Platform for Aarch64Platform {
 
     fn halt(&self) {
         unsafe { core::arch::asm!("wfe") };
+    }
+
+    fn heap_arena(&self) -> Option<(*mut u8, usize)> {
+        Some((&raw mut HEAP_ARENA as *mut u8, HEAP_SIZE))
     }
 
     fn enable_interrupts(&self) {

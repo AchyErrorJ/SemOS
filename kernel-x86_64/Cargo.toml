@@ -40,6 +40,9 @@ agent-fetch-test = ["net-extra"]
 source-test = ["net-extra"]
 # `rlib-test`: compile and consume an on-box Rust library from imported source.
 rlib-test = ["autocompile", "net-extra"]
+# `kernel-core-test`: import and compile the full kernel-core crate graph,
+# consume its metadata, and export the resulting rlib for host verification.
+kernel-core-test = ["autocompile", "net-extra"]
 # `git-test`: SemOS-native loose-object history, deferred/catch-up push, and
 # SemFS reboot persistence. The host runs real git fsck/log on the mirror.
 git-test = []

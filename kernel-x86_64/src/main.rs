@@ -36,7 +36,7 @@ extern crate alloc;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::panic::PanicInfo;
 
-/// Kernel global allocator — wraps the 128 MiB free-list heap arena
+/// Kernel global allocator — wraps the platform-owned free-list heap arena
 /// (`kernel_core::memory::heap`, initialised at boot before any allocation).
 /// Enables `alloc` (Box/Vec/String) inside the kernel, used by tiny-skia for
 /// 2D vector rendering (M8) and available for later kernel work. The same
@@ -682,6 +682,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static RLIB_SMOKE_SOURCE: &[u8] = include_bytes!(
         "../../user-programs/semos-rustc/test-sources/rlib-smoke.rs"
     );
+    #[cfg(feature = "kernel-core-test")]
+    static KERNEL_CORE_SMOKE_SOURCE: &[u8] = include_bytes!(
+        "../../user-programs/semos-rustc/test-sources/kernel-core-smoke.rs"
+    );
     #[cfg(feature = "rlib-test")]
     static RLIB_SRBL_SOURCES: [(&str, &[u8]); 5] = [
         ("/src/tools/semos-srbl/src/lib.rs", include_bytes!("../../tools/semos-srbl/src/lib.rs")),
@@ -923,6 +927,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
         let _ = Namespace::create_file("/alloc-smoke.rs", SecurityTier::Public, ALLOC_SMOKE_SOURCE);
         let _ = Namespace::create_file("/rlib-smoke.rs", SecurityTier::Public, RLIB_SMOKE_SOURCE);
+        #[cfg(feature = "kernel-core-test")]
+        let _ = Namespace::create_file(
+            "/kernel-core-smoke.rs",
+            SecurityTier::Public,
+            KERNEL_CORE_SMOKE_SOURCE,
+        );
         #[cfg(feature = "rlib-test")]
         {
             for directory in ["/src", "/src/tools", "/src/tools/semos-srbl", "/src/tools/semos-srbl/src"] {
@@ -1190,6 +1200,13 @@ fn init_loader_task() {
         match crate::context::spawn_task("rlib-test", rlib_test_task) {
             Some(slot) => println!("[rlib-test] feeder task in slot {}", slot),
             None => println!("[rlib-test] could not spawn feeder task"),
+        }
+    }
+    #[cfg(feature = "kernel-core-test")]
+    {
+        match crate::context::spawn_task("kernel-core-test", kernel_core_test_task) {
+            Some(slot) => println!("[kernel-core-test] feeder task in slot {}", slot),
+            None => println!("[kernel-core-test] could not spawn feeder task"),
         }
     }
 
@@ -1662,6 +1679,76 @@ fn rlib_test_task() {
     push("/tmp/rlib-smoke\n");
     let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
     println!("[rlib-test] script complete");
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
+#[cfg(feature = "kernel-core-test")]
+fn kernel_core_test_task() {
+    use kernel_core::fs::paths::Namespace;
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+
+    const RLIB: &str = "/src/deps/libkernel_core-57376f4dd00e82bd.rlib";
+
+    fn push(command: &str) {
+        for &byte in command.as_bytes() {
+            tty::input_push(byte);
+        }
+    }
+    fn wait_for(path: &str, seconds: usize) -> bool {
+        for elapsed in 0..seconds {
+            if Namespace::resolve(path).is_ok() {
+                return true;
+            }
+            if elapsed != 0 && elapsed % 300 == 0 {
+                println!("[kernel-core-test] waiting for {} after {}s", path, elapsed);
+            }
+            let _ = dispatch(SYS_SLEEP, 62, 0, 0, 0);
+        }
+        Namespace::resolve(path).is_ok()
+    }
+
+    let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
+    let command = alloc::format!(
+        "source fetch http://10.0.2.2:8000/semos-kernel-core-source.tar {}\n",
+        option_env!("SEMOS_SOURCE_TEST_HASH").unwrap_or("missing")
+    );
+    push(&command);
+    if !wait_for("/src/kernel-core.plan", 600) {
+        println!("[kernel-core-test] SOURCE_IMPORT_FAIL");
+        loop {
+            let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+        }
+    }
+
+    println!("[kernel-core-test] source imported; starting 58-crate build");
+    let started = kernel_core::platform::ticks();
+    push("source run /src/kernel-core.plan && echo KERNEL_CORE_PLAN_OK || echo KERNEL_CORE_PLAN_FAIL\n");
+    if !wait_for(RLIB, 4 * 60 * 60) {
+        println!("[kernel-core-test] BUILD_TIMEOUT");
+        loop {
+            let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+        }
+    }
+    println!(
+        "[kernel-core-test] rlib present after {} ticks",
+        kernel_core::platform::ticks().saturating_sub(started)
+    );
+
+    push("semos-rustc --crate-name kernel_core_smoke --crate-type lib --edition=2021 --emit=metadata -o /tmp/kernel-core-smoke.rmeta /kernel-core-smoke.rs --extern kernel_core=/src/deps/libkernel_core-57376f4dd00e82bd.rlib -L dependency=/src/deps --target x86_64-unknown-none && echo KERNEL_CORE_METADATA_PASS || echo KERNEL_CORE_METADATA_FAIL\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("cp /src/deps/libkernel_core-57376f4dd00e82bd.rlib /tmp/libkernel_core.rlib && echo KERNEL_CORE_EXPORT_COPY_OK || echo KERNEL_CORE_EXPORT_COPY_FAIL\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("sem-git init /tmp\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("sem-git remote /tmp 10.0.2.2:9419\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("sem-git commit /tmp export kernel core rlib\n");
+    let _ = dispatch(SYS_SLEEP, 180 * 62, 0, 0, 0);
+    push("sem-git log /tmp\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    println!("[kernel-core-test] script complete");
     loop {
         let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
     }

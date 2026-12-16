@@ -18,12 +18,10 @@ pub const MAX_LINKS: usize = 16;
 
 /// Maximum content size — the per-file ceiling (FIXED, not "all free frames":
 /// a single file must never be able to drain memory and starve everything
-/// else). 2 MiB for FS large-files Model A, stage 1: content is still one
-/// heap-`Allocated` blob (contiguous, so `as_bytes()` is unchanged), so the
-/// real bound is the 128 MiB heap — this is the heap-safe step. Stage 2a
-/// frame-backs content (contiguous frames via `phys_to_virt`) to lift this to
-/// ~128 MiB without touching the heap; see ROADMAP.
-pub const MAX_CONTENT_SIZE: usize = 2 * 1024 * 1024;
+/// else). Native compilation needs room for the unoptimized kernel-core rlib
+/// (about 130 MiB). Content remains one contiguous heap-`Allocated` blob;
+/// frame-backed content can reduce this heap cost later.
+pub const MAX_CONTENT_SIZE: usize = 192 * 1024 * 1024;
 
 /// Object content type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +40,9 @@ pub enum ContentType {
 }
 
 /// Maximum size for a heap-Allocated object's content. Bounded so a
-/// runaway FWRITE can't drain the 128 MiB kernel heap on a single file.
+/// runaway FWRITE can't drain the kernel heap on a single file.
 /// Larger than MAX_CONTENT_SIZE would be inconsistent; keep them aligned.
-pub const MAX_FILE_CONTENT: usize = MAX_CONTENT_SIZE; // 2 MiB (stage 1)
+pub const MAX_FILE_CONTENT: usize = MAX_CONTENT_SIZE;
 
 /// Object content storage.
 ///

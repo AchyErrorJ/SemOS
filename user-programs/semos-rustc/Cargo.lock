@@ -3082,6 +3082,7 @@ dependencies = [
 name = "semos-std"
 version = "0.0.1"
 dependencies = [
+ "foldhash",
  "hashbrown 0.15.5",
 ]
 

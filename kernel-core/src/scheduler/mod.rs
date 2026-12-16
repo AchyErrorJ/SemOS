@@ -72,7 +72,7 @@ pub const SCHEDULER_TICK_HZ: u64 = 62;
 /// #DF whose CR2 sits just below RSP in the `TASK_STACKS` range means bump this.
 ///
 /// At 256 KiB × MAX_TASKS = 4 MiB of BSS, still comfortable against the
-/// 128 MiB heap budget. Overflow is a hard fault, not silent corruption.
+/// heap budget. Overflow is a hard fault, not silent corruption.
 pub const TASK_STACK_SIZE: usize = 256 * 1024;
 
 /// Task state

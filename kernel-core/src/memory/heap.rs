@@ -7,10 +7,8 @@
 //!
 //! # Design
 //!
-//! - **Fixed 128 MiB arena** carved out of `static mut HEAP_ARENA`. Sized
-//!   to fit comfortably under the kernel's existing BSS budget while
-//!   leaving enough headroom for cargo's working-set during a small
-//!   build. Bump or shrink later based on real telemetry.
+//! - **Platform-owned arena** sized for the machine's workload. Keeping the
+//!   storage outside kernel-core prevents its rlib from embedding the heap.
 //! - **First-fit free list**, sorted by address. Coalesces with both
 //!   neighbours on free.
 //! - **Min block size = 32 bytes** (16-byte header + minimum 16-byte
@@ -40,19 +38,13 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Arena size — 128 MiB. Tunable via this single constant.
-const HEAP_SIZE: usize = 128 * 1024 * 1024;
-
 /// Minimum size of a free block (including the 16-byte header).
 /// Sized so the smallest payload meets x86_64 SIMD alignment.
 const MIN_BLOCK_SIZE: usize = 32;
 
-/// The actual arena. Placed in BSS, zero-initialized at boot. `Aligned`
-/// wrapper bumps the alignment to 16 bytes so the first block's header
-/// is naturally aligned.
-#[repr(C, align(16))]
-struct Aligned([u8; HEAP_SIZE]);
-static mut HEAP_ARENA: Aligned = Aligned([0u8; HEAP_SIZE]);
+/// The arena belongs to the platform kernel so this crate's rlib does not
+/// contain hundreds of MiB of zero-filled storage.
+static ARENA_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// Free-list head — pointer to the first free block, or null.
 static mut FREE_HEAD: *mut FreeBlock = core::ptr::null_mut();
@@ -90,13 +82,17 @@ const HEADER_SIZE: usize = core::mem::size_of::<UsedBlock>();
 /// `allocate` / `deallocate`. Safe to call from a single-threaded
 /// kernel-init path.
 pub fn init() {
+    let (arena_ptr, arena_size) = match crate::platform::get().heap_arena() {
+        Some(arena) => arena,
+        None => return,
+    };
     unsafe {
-        let arena_ptr = &raw mut HEAP_ARENA as *mut u8;
         let first = arena_ptr as *mut FreeBlock;
-        (*first).size = HEAP_SIZE;
+        (*first).size = arena_size;
         (*first).next = core::ptr::null_mut();
         FREE_HEAD = first;
     }
+    ARENA_SIZE.store(arena_size, Ordering::Release);
     INIT_DONE.store(1, Ordering::Release);
 }
 
@@ -114,7 +110,7 @@ pub fn stats() -> (usize, usize, usize) {
             count += 1;
             cur = (*cur).next;
         }
-        (HEAP_SIZE.saturating_sub(free_bytes), free_bytes, count)
+        (ARENA_SIZE.load(Ordering::Acquire).saturating_sub(free_bytes), free_bytes, count)
     }
 }
 

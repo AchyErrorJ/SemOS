@@ -486,6 +486,13 @@ pub struct CannotFindCrate {
 impl<G: EmissionGuarantee> Diagnostic<'_, G> for CannotFindCrate {
     #[track_caller]
     fn into_diag(self, dcx: DiagCtxtHandle<'_>, level: Level) -> Diag<'_, G> {
+        #[cfg(target_os = "none")]
+        semos_std::println!(
+            "[metadata] cannot find crate={} current={} info={}",
+            self.crate_name,
+            self.current_crate,
+            self.add_info
+        );
         let mut diag = Diag::new(dcx, level, fluent::metadata_cannot_find_crate);
         diag.arg("crate_name", self.crate_name);
         diag.arg("current_crate", self.current_crate);

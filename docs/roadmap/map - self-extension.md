@@ -151,12 +151,15 @@ that makes the boot switch physical.
   52 seconds. The normalized image boots to the SemOS shell.
 - [ ] rebuilt image byte-reproducible vs the host-built one (or diff understood)
 
-**Build-harness checkpoint (2026-12-13):** `tools/make-kernel-core-plan.py`
+**Build-harness checkpoint (2026-12-14):** `tools/make-kernel-core-plan.py`
 captures a clean Cargo build plan for 58 non-sysroot crates, emits a 16.5 MB
 source archive, and generates strict `sem-sh -f` commands. Serial curve25519
-avoids the only host proc-macro; build-script cfg flags and generated files are
-preserved. `sem-sh` now supports strict script files and `env KEY=VALUE`.
-The kernel object heap is 128 MiB for this workload.
+avoids the only host proc-macro; `polyval_force_soft` avoids the unavailable
+on-box assembler. Build-script cfg flags and generated files are preserved.
+`sem-sh` supports strict script files, `env KEY=VALUE`, and binary-safe `cp`.
+`tools/run-kernel-core-host-plan.sh` verifies the complete host plan and a
+metadata consumer. `tools/run-kernel-core-qemu.sh` is the RAM-only guest
+acceptance harness; it exports the rlib through SemOS Git for host verification.
 
 Resolved failures with evidence:
 - SemFS stopped the 275-file import at registry capacity and then at 64 Git
@@ -169,11 +172,14 @@ Resolved failures with evidence:
   The compiler's standard-library injection now adds `#[macro_use]` to core,
   which passes the macro smoke and original Rust-2015 `hash32` without source
   patches or edition changes.
-- The first complete host attempt reached `polyval` (37/58) and failed GNU
-  assembly because Cranelift emitted `pclmulqdq xmm0, xmm1, 0` without the
-  required immediate prefix. The template now emits `$0`-style immediates and
-  the compiler builds, but **the full host plan has not been rerun since that
-  fix**. No on-box `kernel-core` build is claimed yet.
+- `polyval` initially caused recursive rustc invocation: global assembly asked
+  for LLVM, but rustc-host always supplies Cranelift. The host now uses GNU `as`
+  and maps `rust-lld` to `as` correctly. The complete 58-crate host plan passes.
+- Cranelift embedded the kernel heap's zero-filled arena in the kernel-core
+  rlib: a 1 GiB arena produced a 1.1 GiB artifact. The arena now belongs to the
+  platform kernels (1 GiB x86_64, 128 MiB AArch64), reducing the rlib to 7.9 MiB.
+  The file ceiling is 192 MiB and large positional writes avoid one full copy.
+  All 143 kernel-core tests and both architecture checks pass.
 
 ### M22b — A/B boot slots + watchdog rollback — MACHINERY DONE 2026-09-08 (QEMU)
 The non-negotiable safety net — a self-modifying OS *will* produce a broken kernel.
