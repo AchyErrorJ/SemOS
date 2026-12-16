@@ -44,7 +44,7 @@ for raw in Path('out/kernel-core.plan').read_text().splitlines():
 print('HOST KERNEL CORE PLAN PASS')
 PY
 
-RLIB=/tmp/semos-kernel-host-plan/src/deps/libkernel_core-57376f4dd00e82bd.rlib
+RLIB=/tmp/semos-kernel-host-plan/src/deps/libkernel_core-selfdev.rlib
 SYSROOT="$ROOT/user-programs/rustc-host/sysroot-test/target/x86_64-unknown-none/release/deps"
 test -f "$RLIB"
 ar t "$RLIB"

@@ -1689,7 +1689,7 @@ fn kernel_core_test_task() {
     use kernel_core::fs::paths::Namespace;
     use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
 
-    const RLIB: &str = "/src/deps/libkernel_core-57376f4dd00e82bd.rlib";
+    const RLIB: &str = "/src/deps/libkernel_core-selfdev.rlib";
 
     fn push(command: &str) {
         for &byte in command.as_bytes() {
@@ -1736,9 +1736,9 @@ fn kernel_core_test_task() {
         kernel_core::platform::ticks().saturating_sub(started)
     );
 
-    push("semos-rustc --crate-name kernel_core_smoke --crate-type lib --edition=2021 --emit=metadata -o /tmp/kernel-core-smoke.rmeta /kernel-core-smoke.rs --extern kernel_core=/src/deps/libkernel_core-57376f4dd00e82bd.rlib -L dependency=/src/deps --target x86_64-unknown-none && echo KERNEL_CORE_METADATA_PASS || echo KERNEL_CORE_METADATA_FAIL\n");
+    push("semos-rustc --crate-name kernel_core_smoke --crate-type lib --edition=2021 --emit=metadata -o /tmp/kernel-core-smoke.rmeta /kernel-core-smoke.rs --extern kernel_core=/src/deps/libkernel_core-selfdev.rlib -L dependency=/src/deps --target x86_64-unknown-none && echo KERNEL_CORE_METADATA_PASS || echo KERNEL_CORE_METADATA_FAIL\n");
     let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
-    push("cp /src/deps/libkernel_core-57376f4dd00e82bd.rlib /tmp/libkernel_core.rlib && echo KERNEL_CORE_EXPORT_COPY_OK || echo KERNEL_CORE_EXPORT_COPY_FAIL\n");
+    push("cp /src/deps/libkernel_core-selfdev.rlib /tmp/libkernel_core.rlib && echo KERNEL_CORE_EXPORT_COPY_OK || echo KERNEL_CORE_EXPORT_COPY_FAIL\n");
     let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
     push("sem-git init /tmp\n");
     let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);

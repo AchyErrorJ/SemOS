@@ -161,6 +161,12 @@ on-box assembler. Build-script cfg flags and generated files are preserved.
 metadata consumer. `tools/run-kernel-core-qemu.sh` is the RAM-only guest
 acceptance harness; it exports the rlib through SemOS Git for host verification.
 
+**Harness follow-up (2026-12-17):** the final `kernel_core` invocation uses the
+stable `libkernel_core-selfdev.rlib` filename instead of making both harnesses
+track Cargo's changing `extra-filename` hash. Dependency artifact hashes are
+unchanged. A clean Linux baseline passes all 144 kernel-core tests and
+regenerates all 58 invocations with matching producer/consumer paths.
+
 Resolved failures with evidence:
 - SemFS stopped the 275-file import at registry capacity and then at 64 Git
   fanout directories. The registry now grows on demand and directories support

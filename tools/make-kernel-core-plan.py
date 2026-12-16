@@ -152,6 +152,15 @@ def rustc_command(inv, root):
                 command.extend([arg, f"{root}/deps"])
             elif arg == "--emit":
                 command.extend([arg, "metadata,link"])
+            elif (
+                arg == "-C"
+                and value.startswith("extra-filename=")
+                and inv["crate"] == "kernel_core"
+            ):
+                # The final artifact is consumed by both acceptance harnesses.
+                # Keep its path stable as kernel-core changes; dependency
+                # filenames retain Cargo's hashes.
+                command.extend([arg, "extra-filename=-selfdev"])
             elif arg == "-C" and (value.startswith("opt-level=") or value == "linker-plugin-lto"):
                 if value.startswith("opt-level="):
                     command.extend([arg, "opt-level=0"])
