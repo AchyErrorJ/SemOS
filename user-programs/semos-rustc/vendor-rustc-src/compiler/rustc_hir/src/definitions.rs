@@ -108,8 +108,8 @@ pub struct DisambiguatorState {
 }
 
 impl DisambiguatorState {
-    pub const fn new() -> Self {
-        Self { next: Default::default() }
+    pub fn new() -> Self {
+        Self { next: UnordMap::default() }
     }
 
     /// Creates a `DisambiguatorState` where the next allocated `(LocalDefId, DefPathData)` pair

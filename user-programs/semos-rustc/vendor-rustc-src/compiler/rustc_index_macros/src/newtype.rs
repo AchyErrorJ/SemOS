@@ -135,6 +135,18 @@ impl Parse for Newtype {
                     }
 
                     #[inline]
+                    fn forward_overflowing(start: Self, u: usize) -> (Self, bool) {
+                        let (v, overflow) = Self::index(start).overflowing_add(u);
+                        (Self::from_usize(v), overflow)
+                    }
+
+                    #[inline]
+                    fn backward_overflowing(start: Self, u: usize) -> (Self, bool) {
+                        let (v, overflow) = Self::index(start).overflowing_sub(u);
+                        (Self::from_usize(v), overflow)
+                    }
+
+                    #[inline]
                     fn backward_checked(start: Self, u: usize) -> Option<Self> {
                         Self::index(start).checked_sub(u).map(Self::from_usize)
                     }
@@ -155,7 +167,6 @@ impl Parse for Newtype {
         Ok(Self(quote! {
             #(#attrs)*
             #[derive(Clone, Copy, PartialEq, Eq, Hash, #(#derive_paths),*)]
-            #[cfg_attr(#gate_rustc_only_cfg, rustc_layout_scalar_valid_range_end(#max))]
             #[cfg_attr(#gate_rustc_only_cfg, rustc_pass_by_value)]
             #vis struct #name {
                 private_use_as_methods_instead: u32,

@@ -1323,6 +1323,18 @@ fn init_loader_task() {
         }
     }
 
+    // `--features media-test`: DEMO 110 media generator harness. Feeder
+    // installs chime/pixels through semos-pkg, then runs them to produce
+    // /apps/out/chime.wav and /apps/out/pixels.png. Host validates bytes
+    // from the SemFS journal after a hard kill.
+    #[cfg(feature = "media-test")]
+    {
+        match crate::context::spawn_task("media-test", media_test_task) {
+            Some(slot) => println!("[media-test] feeder task in slot {}", slot),
+            None => println!("[media-test] could not spawn feeder task"),
+        }
+    }
+
     // `--features tui-stress-test`: headless DEMO 101 — the agent TUI stream
     // stress repro (flooding write_file JSON + status-beat burst) with pixel
     // readback assertions. Runs once early, then parks.
@@ -2181,6 +2193,31 @@ fn netlisten_test_task() {
         let code = dispatch(SYS_WAIT, pid, 0, 0, 0);
         println!("[netlisten-test] guest exited code={:#x}", code);
     }
+    loop {
+        let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+    }
+}
+
+/// `--features media-test` feeder: DEMO 110 media generator. Boot 1
+/// installs both packages (compile + serial-approved install) and runs
+/// them to generate the media files. Parks forever (task_exit_stub).
+#[cfg(feature = "media-test")]
+fn media_test_task() {
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    for (line, pause) in [
+        ("semos update\n", 10u64),
+        ("semos install chime\n", 300),
+        ("semos install pixels\n", 300),
+        ("chime\n", 15),
+        ("pixels\n", 15),
+    ] {
+        for &b in line.as_bytes() {
+            tty::input_push(b);
+        }
+        let _ = dispatch(SYS_SLEEP, pause * 62, 0, 0, 0);
+    }
+    println!("[media-test] media generated — hard-kill and inspect the journal");
     loop {
         let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
     }

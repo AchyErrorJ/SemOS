@@ -1154,7 +1154,7 @@ pub struct Resolver<'ra, 'tcx> {
     tcx: TyCtxt<'tcx>,
 
     /// Item with a given `LocalDefId` was defined during macro expansion with ID `ExpnId`.
-    expn_that_defined: UnordMap<LocalDefId, ExpnId> = Default::default(),
+    expn_that_defined: UnordMap<LocalDefId, ExpnId> = UnordMap::default(),
 
     graph_root: Module<'ra>,
 
@@ -1165,8 +1165,8 @@ pub struct Resolver<'ra, 'tcx> {
     extern_prelude: FxIndexMap<Macros20NormalizedIdent, ExternPreludeEntry<'ra>>,
 
     /// N.B., this is used only for better diagnostics, not name resolution itself.
-    field_names: LocalDefIdMap<Vec<Ident>> = Default::default(),
-    field_defaults: LocalDefIdMap<Vec<Symbol>> = Default::default(),
+    field_names: LocalDefIdMap<Vec<Ident>> = UnordMap::default(),
+    field_defaults: LocalDefIdMap<Vec<Symbol>> = UnordMap::default(),
 
     /// Span of the privacy modifier in fields of an item `DefId` accessible with dot syntax.
     /// Used for hints during error reporting.

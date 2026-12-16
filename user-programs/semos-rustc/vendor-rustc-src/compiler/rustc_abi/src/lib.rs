@@ -952,6 +952,18 @@ impl AddAssign for Size {
 #[cfg(feature = "nightly")]
 impl Step for Size {
     #[inline]
+    fn forward_overflowing(start: Self, u: usize) -> (Self, bool) {
+        let (v, overflow) = start.raw.overflowing_add(u as u64);
+        (Self { raw: v }, overflow)
+    }
+
+    #[inline]
+    fn backward_overflowing(start: Self, u: usize) -> (Self, bool) {
+        let (v, overflow) = start.raw.overflowing_sub(u as u64);
+        (Self { raw: v }, overflow)
+    }
+
+    #[inline]
     fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>) {
         u64::steps_between(&start.bytes(), &end.bytes())
     }

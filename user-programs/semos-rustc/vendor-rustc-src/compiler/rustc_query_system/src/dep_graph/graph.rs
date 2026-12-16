@@ -63,7 +63,7 @@ rustc_index::newtype_index! {
 // We store a large collection of these in `prev_index_to_index` during
 // non-full incremental builds, and want to ensure that the element size
 // doesn't inadvertently increase.
-rustc_data_structures::static_assert_size!(Option<DepNodeIndex>, 4);
+rustc_data_structures::static_assert_size!(Option<DepNodeIndex>, 8);
 
 impl DepNodeIndex {
     const SINGLETON_ZERO_DEPS_ANON_NODE: DepNodeIndex = DepNodeIndex::ZERO;

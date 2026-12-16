@@ -46,6 +46,8 @@ LIGHTS_OUT = b"lights: manual toggle (hub intent is the real action)\n"
 # template's $CMD expands to the received command text at dispatch time.
 LIGHTS_INTENT = (b"patterns=lights,light|action=udp:9002:$CMD"
                  b"|reply=lights command sent")
+CHIME_OUT = b"chime: wrote /apps/out/chime.wav\n"
+PIXELS_OUT = b"pixels: wrote /apps/out/pixels.png\n"
 
 # name, version, kind, deps, source file, expected selftest stdout, hub intent
 PACKAGES = [
@@ -53,6 +55,8 @@ PACKAGES = [
     ("cowsay", "1.0.0", "bin", [], "cowsay.rs", COWSAY_OUT, b""),
     ("motd", "1.0.0", "bin", ["fortune"], "motd.rs", MOTD_OUT, b""),
     ("lights", "1.0.0", "bin", [], "lights.rs", LIGHTS_OUT, LIGHTS_INTENT),
+    ("chime", "1.0.0", "bin", [], "chime.rs", CHIME_OUT, b""),
+    ("pixels", "1.0.0", "bin", [], "pixels.rs", PIXELS_OUT, b""),
 ]
 
 

@@ -274,14 +274,41 @@ fn append_sysroot_objects(objects: &mut Vec<InputObject>) -> Result<(), String> 
         let file_name = core::str::from_utf8(&name[..name_len])
             .map_err(|_| String::from("invalid UTF-8 in sysroot file name"))?;
         if file_name.ends_with(".rlib") {
-            let path = alloc::format!("/sysroot/{}", file_name);
-            let bytes = semos_std::fs::read(&path)
-                .map_err(|_| alloc::format!("failed to read {}", path))?;
+            // The sysroot is a raw disk blob (Layer B), not a namespace
+            // path: fs::read("/sysroot/...") fails. Read it through the
+            // SYS_SYSROOT_* syscall interface instead.
+            let bytes = read_sysroot_file(index, length)
+                .ok_or_else(|| alloc::format!("failed to read sysroot record {}", file_name))?;
             parse_archive(file_name, &bytes, objects)?;
         }
         index += 1;
     }
     Ok(())
+}
+
+/// Read one sysroot record fully through SYS_SYSROOT_READ (idx, offset,
+/// buf, len). The disk blob is not a namespace file, so this is the only
+/// supported path. Returns None when the record can't be read.
+fn read_sysroot_file(index: u64, total_len: u64) -> Option<Vec<u8>> {
+    use semos_std::arch::{SYS_SYSROOT_READ, syscall4};
+    let mut out = Vec::with_capacity(total_len as usize);
+    let mut offset = 0u64;
+    let mut buf = [0u8; 4096];
+    while offset < total_len {
+        let want = core::cmp::min(buf.len() as u64, total_len - offset);
+        let n = unsafe {
+            syscall4(SYS_SYSROOT_READ, index, offset, buf.as_mut_ptr() as u64, want)
+        };
+        if n == u64::MAX {
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        offset += n;
+    }
+    if out.len() as u64 == total_len { Some(out) } else { None }
 }
 
 fn is_got(kind: u32) -> bool {

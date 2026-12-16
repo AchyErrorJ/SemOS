@@ -91,6 +91,9 @@ netlisten-test = ["net-extra"]
 # `std-collections-test`: std-net follow-up — HashMap / create_dir_all /
 # Arc / available_parallelism / yield_now acceptance guest.
 std-collections-test = ["net-extra"]
+# `media-test`: DEMO 110 media generator — feeder installs chime/pixels
+# and runs them to generate WAV/PNG files on the SemFS journal.
+media-test = ["autocompile"]
 # `tui-stress-test`: headless DEMO 101 — replays a flooding agent stream
 # (huge write_file JSON, status-beat burst) through the TUI and asserts pane
 # invariants by pixel readback (the on-hardware "streams superimposed" bug).
