@@ -23,7 +23,7 @@ pub fn args() -> Vec<String> {
     }
     unsafe {
         let argc = *(sp as *const u64) as usize;
-        // Defensive cap — the kernel limits argv to 32 items, but never
+        // Defensive cap — the kernel limits argv to 128 items, but never
         // trust a single read into a Vec capacity.
         let argc = argc.min(256);
         let argv = (sp + 8) as *const u64;
@@ -52,7 +52,7 @@ unsafe fn cstr_to_string(ptr: *const u8) -> String {
     let mut len = 0usize;
     while *ptr.add(len) != 0 {
         len += 1;
-        if len > 4096 {
+        if len > 8192 {
             break; // sanity bound
         }
     }

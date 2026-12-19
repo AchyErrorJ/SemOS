@@ -384,8 +384,6 @@ impl<'a> CrateLocator<'a> {
         &self,
         crate_rejections: &mut CrateRejections,
     ) -> Result<Option<Library>, CrateError> {
-        #[cfg(target_os = "none")]
-        semos_std::println!("[metadata] locate={} exact_paths={}", self.crate_name, self.exact_paths.len());
         if !self.exact_paths.is_empty() {
             return self.find_commandline_library(crate_rejections);
         }
@@ -726,16 +724,6 @@ impl<'a> CrateLocator<'a> {
         libpath: &Path,
     ) -> Option<Svh> {
         let header = metadata.get_header();
-        #[cfg(target_os = "none")]
-        semos_std::println!(
-            "[metadata] candidate={} name={} proc={} expected_proc={} triple={} expected={}",
-            libpath.display(),
-            header.name,
-            header.is_proc_macro_crate,
-            self.is_proc_macro,
-            header.triple,
-            self.tuple
-        );
         if header.is_proc_macro_crate != self.is_proc_macro {
             info!(
                 "Rejecting via proc macro: expected {} got {}",

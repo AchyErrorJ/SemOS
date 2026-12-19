@@ -1690,6 +1690,9 @@ fn kernel_core_test_task() {
     use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
 
     const RLIB: &str = "/src/deps/libkernel_core-selfdev.rlib";
+    const PLAN_DONE: &str = "/tmp/kernel-core-plan.ok";
+    const METADATA: &str = "/tmp/kernel-core-metadata.ok";
+    const EXPORT: &str = "/tmp/kernel-core-export.ok";
 
     fn push(command: &str) {
         for &byte in command.as_bytes() {
@@ -1708,44 +1711,66 @@ fn kernel_core_test_task() {
         }
         Namespace::resolve(path).is_ok()
     }
-
-    let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
-    let command = alloc::format!(
-        "source fetch http://10.0.2.2:8000/semos-kernel-core-source.tar {}\n",
-        option_env!("SEMOS_SOURCE_TEST_HASH").unwrap_or("missing")
-    );
-    push(&command);
-    if !wait_for("/src/kernel-core.plan", 600) {
-        println!("[kernel-core-test] SOURCE_IMPORT_FAIL");
+    fn park() -> ! {
         loop {
             let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
         }
     }
 
+    let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
+    let command = alloc::format!(
+        "source fetch http://10.0.2.2:8000/semos-kernel-core-source.tar {} && echo ok > /tmp/kernel-core-source.ok\n",
+        option_env!("SEMOS_SOURCE_TEST_HASH").unwrap_or("missing")
+    );
+    push(&command);
+    if !wait_for("/tmp/kernel-core-source.ok", 600) {
+        println!("[kernel-core-test] SOURCE_IMPORT_FAIL");
+        park();
+    }
+
     println!("[kernel-core-test] source imported; starting 58-crate build");
+    let _ = Namespace::unlink(RLIB);
     let started = kernel_core::platform::ticks();
-    push("source run /src/kernel-core.plan && echo KERNEL_CORE_PLAN_OK || echo KERNEL_CORE_PLAN_FAIL\n");
-    if !wait_for(RLIB, 4 * 60 * 60) {
+    push("source run /src/kernel-core.plan && echo ok > /tmp/kernel-core-plan.ok && echo KERNEL_CORE_PLAN_OK || echo KERNEL_CORE_PLAN_FAIL\n");
+    if !wait_for(PLAN_DONE, 4 * 60 * 60) {
         println!("[kernel-core-test] BUILD_TIMEOUT");
-        loop {
-            let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
-        }
+        park();
     }
     println!(
         "[kernel-core-test] rlib present after {} ticks",
         kernel_core::platform::ticks().saturating_sub(started)
     );
 
-    push("semos-rustc --crate-name kernel_core_smoke --crate-type lib --edition=2021 --emit=metadata -o /tmp/kernel-core-smoke.rmeta /kernel-core-smoke.rs --extern kernel_core=/src/deps/libkernel_core-selfdev.rlib -L dependency=/src/deps --target x86_64-unknown-none && echo KERNEL_CORE_METADATA_PASS || echo KERNEL_CORE_METADATA_FAIL\n");
-    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
-    push("cp /src/deps/libkernel_core-selfdev.rlib /tmp/libkernel_core.rlib && echo KERNEL_CORE_EXPORT_COPY_OK || echo KERNEL_CORE_EXPORT_COPY_FAIL\n");
-    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    let metadata_script: &[u8] = b"semos-rustc --crate-name kernel_core_smoke --crate-type lib --edition=2021 --emit=metadata -o /tmp/kernel-core-smoke.rmeta /kernel-core-smoke.rs --extern kernel_core=/src/deps/libkernel_core-selfdev.rlib -L dependency=/src/deps --target x86_64-unknown-none\n";
+    if Namespace::create_file(
+        "/kernel-core-metadata.plan",
+        kernel_core::semantic::object::SecurityTier::Public,
+        metadata_script,
+    )
+    .is_err()
+    {
+        println!("KERNEL_CORE_METADATA_FAIL");
+        park();
+    }
+    push("source run /kernel-core-metadata.plan && echo ok > /tmp/kernel-core-metadata.ok && echo KERNEL_CORE_METADATA_PASS || echo KERNEL_CORE_METADATA_FAIL\n");
+    if !wait_for(METADATA, 600) {
+        println!("KERNEL_CORE_METADATA_FAIL");
+        park();
+    }
+    push("source run /src/kernel-core-export.plan && echo KERNEL_CORE_EXPORT_COPY_OK || echo KERNEL_CORE_EXPORT_COPY_FAIL\n");
+    if !wait_for(EXPORT, 60) {
+        println!("KERNEL_CORE_EXPORT_COPY_FAIL");
+        park();
+    }
     push("sem-git init /tmp\n");
     let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
     push("sem-git remote /tmp 10.0.2.2:9419\n");
     let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
-    push("sem-git commit /tmp export kernel core rlib\n");
-    let _ = dispatch(SYS_SLEEP, 180 * 62, 0, 0, 0);
+    push("sem-git commit /tmp export kernel core rlib && echo ok > /tmp/kernel-core-git.ok || echo KERNEL_CORE_GIT_FAIL\n");
+    if !wait_for("/tmp/kernel-core-git.ok", 600) {
+        println!("KERNEL_CORE_GIT_FAIL");
+        park();
+    }
     push("sem-git log /tmp\n");
     let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
     println!("[kernel-core-test] script complete");

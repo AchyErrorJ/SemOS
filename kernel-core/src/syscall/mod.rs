@@ -2783,15 +2783,11 @@ fn spawn_elf_bytes(elf_data: &[u8], name: &'static str, spawn_tier: u8, spawn_ar
 /// Waits for a child process to exit and returns its exit code.
 /// If pid == 0, waits for any child.
 ///
-/// Ring-3 children (the `std::process::Command` case) never reach the
-/// PROCESS_TABLE Zombie state — see the `handle_exit` note: current_pid()
-/// isn't refreshed on context switch, so exit can't mark the right
-/// Process as Zombie. The exit code DOES land on the scheduler slot
-/// (`set_current_exit_code`). So when the child has a scheduler `task_id`
-/// we block on that slot via the same `join_block` path SYS_THREAD_JOIN
-/// uses, which is reliable for Ring-3 children. We fall back to the
-/// PROCESS_TABLE `wait()` path only when there's no task_id (the legacy
-/// kernel-parent case that already worked).
+/// Ring-3 children are joined through their scheduler slots because that path
+/// reliably carries the exit code. Once the slot has exited, the corresponding
+/// process-table entry is reaped so repeated compiler/process invocations do
+/// not exhaust MAX_PROCESSES or the parent's fixed-size child list. The legacy
+/// PROCESS_TABLE wait remains for kernel-parent children without a task_id.
 fn handle_wait(pid: u64) -> u64 {
     use crate::scheduler::TaskState;
 
@@ -2811,6 +2807,11 @@ fn handle_wait(pid: u64) -> u64 {
     }
 
     let child_pid = crate::process::ProcessId(pid as u32);
+    let finish = |slot: usize| {
+        let code = crate::scheduler::task_exit_code(slot);
+        let _ = crate::process::reap_zombie(child_pid);
+        code
+    };
 
     // Preferred path: block on the child's scheduler slot.
     if let Some(slot) = crate::process::get(child_pid).and_then(|p| p.task_id) {
@@ -2825,7 +2826,7 @@ fn handle_wait(pid: u64) -> u64 {
             // Fast path: already exited.
             if crate::scheduler::task_state(slot) == TaskState::Exited {
                 crate::platform::log("[wait] fast path\n");
-                return crate::scheduler::task_exit_code(slot);
+                return finish(slot);
             }
             // Empty slot → nothing to wait for (stale pid).
             if crate::scheduler::task_state(slot) != TaskState::Empty {
@@ -2838,7 +2839,7 @@ fn handle_wait(pid: u64) -> u64 {
                 crate::platform::log(" code=");
                 crate::platform::log_num(crate::scheduler::task_exit_code(slot));
                 crate::platform::log("\n");
-                return crate::scheduler::task_exit_code(slot);
+                return finish(slot);
             }
             crate::platform::log("[wait] child slot Empty, fallback\n");
         } else {

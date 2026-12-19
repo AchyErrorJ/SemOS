@@ -15,7 +15,8 @@ OVMF_CODE="$QEMUR/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS=/tmp/OVMF_VARS_KERNEL_CORE.fd
 LOG=/tmp/kernel-core-boot.log
 REPO=/tmp/semos-kernel-core-mirror.git
-ONBOX_RLIB=/tmp/semos-kernel-core-onbox.rlib
+ONBOX_DIR=/tmp/semos-kernel-core-onbox
+ONBOX_RLIB="$ONBOX_DIR/libkernel_core-selfdev.rlib"
 CPU_ARGS=(-cpu max)
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then CPU_ARGS=(-enable-kvm -cpu host); fi
 START=$(date +%s)
@@ -43,8 +44,9 @@ for file in "$IMG" "$ROOT/out/sysroot.img" "$OVMF_CODE" "$ARCHIVE" "$PLAN"; do
 done
 [ "$IMG" -nt "$ELF" ] || { echo "stale $IMG — run x86_64-runner after the kernel build"; exit 1; }
 
-rm -rf "$REPO"
-rm -f "$LOG" "$ONBOX_RLIB" /tmp/kernel-core-smoke-onbox.rmeta
+rm -rf "$REPO" "$ONBOX_DIR"
+mkdir -p "$ONBOX_DIR"
+rm -f "$LOG" /tmp/kernel-core-smoke-onbox.rmeta
 python3 "$ROOT/tools/git-mirror-server.py" --repo "$REPO" --bind 127.0.0.1 --port 9419 >/tmp/kernel-core-git-server.log 2>&1 &
 SERVER=$!
 python3 -m http.server 8000 --bind 127.0.0.1 --directory "$ROOT/out" >/tmp/kernel-core-http.log 2>&1 &
@@ -71,8 +73,8 @@ QPID=$!
 wait_for() {
   local pattern="$1" timeout="$2"
   for second in $(seq 1 "$timeout"); do
-    grep -aq "$pattern" "$LOG" 2>/dev/null && return 0
-    if grep -aq '^KERNEL_CORE_PLAN_FAIL\|^KERNEL_CORE_METADATA_FAIL\|SOURCE_IMPORT_FAIL\|BUILD_TIMEOUT\|source HTTP request failed\|KERNEL PANIC' "$LOG" 2>/dev/null; then
+    grep -aEq "$pattern" "$LOG" 2>/dev/null && return 0
+    if grep -aEq '(^|sem-sh\$ )KERNEL_CORE_(PLAN|METADATA|EXPORT_COPY|GIT)_FAIL|SOURCE_IMPORT_FAIL|BUILD_TIMEOUT|source HTTP request failed|KERNEL PANIC' "$LOG" 2>/dev/null; then
       return 1
     fi
     kill -0 "$QPID" 2>/dev/null || return 1
@@ -90,8 +92,8 @@ fail() {
   exit 1
 }
 host_export() {
-  git --git-dir="$REPO" cat-file -e master:libkernel_core.rlib || return 1
-  git --git-dir="$REPO" cat-file -p master:libkernel_core.rlib > "$ONBOX_RLIB" || return 1
+  git --git-dir="$REPO" cat-file -e master:libkernel_core-selfdev.rlib || return 1
+  git --git-dir="$REPO" archive master | tar -x -C "$ONBOX_DIR" || return 1
   git --git-dir="$REPO" fsck --no-dangling || return 1
   ar t "$ONBOX_RLIB" || return 1
   sha256sum "$ARCHIVE" "$ONBOX_RLIB"
@@ -99,8 +101,8 @@ host_export() {
 
 wait_for 'sem-sh\$' 180 || fail 'shell did not start'
 wait_for 'SHA-256 verified' 600 || fail 'source import failed'
-wait_for '^KERNEL_CORE_BUILD_PASS' 14400 || fail 'on-box kernel-core build failed'
-wait_for '^KERNEL_CORE_METADATA_PASS' 600 || fail 'on-box metadata consumer failed'
+wait_for '(^|sem-sh\$ )KERNEL_CORE_BUILD_PASS' 14400 || fail 'on-box kernel-core build failed'
+wait_for '(^|sem-sh\$ )KERNEL_CORE_METADATA_PASS' 600 || fail 'on-box metadata consumer failed'
 wait_for 'script complete' 600 || fail 'kernel-core test did not complete'
 host_export || fail 'rlib export or Git verification failed'
 
@@ -113,7 +115,7 @@ RUSTC_BOOTSTRAP=1 "$ROOT/user-programs/rustc-host/target/x86_64-unknown-linux-gn
   --extern "compiler_builtins=$SYSROOT/libcompiler_builtins-fb74582bf62b1baa.rmeta" \
   --extern "alloc=$SYSROOT/liballoc-custom.rmeta" \
   --extern "kernel_core=$ONBOX_RLIB" \
-  -L "dependency=$SYSROOT" --target x86_64-unknown-none \
+  -L "dependency=$SYSROOT" -L "dependency=$ONBOX_DIR" --target x86_64-unknown-none \
   || fail 'host could not consume the on-box kernel-core rlib'
 
 grep -a 'kernel-core-test\|KERNEL_CORE_BUILD_PASS\|KERNEL_CORE_METADATA_PASS\|export kernel core rlib' "$LOG" | tail -40

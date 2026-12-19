@@ -1975,6 +1975,10 @@ impl CrateMetadata {
         cdata
     }
 
+    pub(crate) fn set_cnum_map(&mut self, cnum_map: CrateNumMap) {
+        self.cnum_map = cnum_map;
+    }
+
     pub(crate) fn dependencies(&self) -> impl Iterator<Item = CrateNum> {
         self.cnum_map.iter().copied()
     }

@@ -399,18 +399,14 @@ fn push(repo: &str) -> Result<(), String> {
         gather(repo, &id, &mut ids)?;
     }
     let started = unsafe { syscall0(SYS_TIME) };
-    let mut bundle = b"SGITP01\0".to_vec();
-    bundle.extend_from_slice(&(ids.len() as u32).to_le_bytes());
     let mut object_bytes = 0usize;
     for id in &ids {
         let loose = read(&object_path(repo, id))?;
-        bundle.extend_from_slice(id);
-        bundle.extend_from_slice(&(loose.len() as u32).to_le_bytes());
-        bundle.extend_from_slice(&loose);
+        let path = format!("/objects/{}", hex(id));
+        post(&host, port, &path, &loose)?;
         object_bytes += loose.len();
     }
-    bundle.extend_from_slice(&tip);
-    post(&host, port, "/push", &bundle)?;
+    post(&host, port, "/refs/heads/master", hex(&tip).as_bytes())?;
     write(&outgoing_path(repo), EMPTY_QUEUE)?;
     let elapsed = unsafe { syscall0(SYS_TIME) }.wrapping_sub(started);
     println!(

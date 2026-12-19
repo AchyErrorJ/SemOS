@@ -1098,6 +1098,28 @@ pub fn exit(code: i32) -> ! {
     }
 }
 
+/// Remove an exited child from the process table and its parent's child list.
+/// Scheduler-based waits call this after reading the task's exit code.
+pub fn reap_zombie(child_pid: ProcessId) -> Option<ExitStatus> {
+    unsafe {
+        let (status, parent_pid) = {
+            let child = PROCESS_TABLE.get_mut(child_pid)?;
+            if child.state != ProcessState::Zombie {
+                return None;
+            }
+            (child.reap(), child.parent)
+        };
+        if let Some(parent) = parent_pid.and_then(|pid| PROCESS_TABLE.get_mut(pid)) {
+            parent.remove_child(child_pid);
+            if parent.state == ProcessState::Waiting {
+                parent.state = ProcessState::Running;
+            }
+        }
+        PROCESS_TABLE.remove(child_pid);
+        Some(status)
+    }
+}
+
 /// Wait for a child process to exit
 pub fn wait(child_pid: ProcessId) -> Option<ExitStatus> {
     let current = current_pid();
@@ -1127,23 +1149,7 @@ pub fn wait(child_pid: ProcessId) -> Option<ExitStatus> {
             crate::scheduler::pick_next();
         }
 
-        // Reap the child
-        let status = if let Some(child) = PROCESS_TABLE.get_mut(child_pid) {
-            child.reap()
-        } else {
-            return None;
-        };
-
-        // Remove from our children
-        if let Some(proc) = PROCESS_TABLE.get_mut(current) {
-            proc.remove_child(child_pid);
-            proc.state = ProcessState::Running;
-        }
-
-        // Remove from process table
-        PROCESS_TABLE.remove(child_pid);
-
-        Some(status)
+        reap_zombie(child_pid)
     }
 }
 

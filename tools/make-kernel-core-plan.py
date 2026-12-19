@@ -174,6 +174,16 @@ def rustc_command(inv, root):
     return shlex.join(command)
 
 
+def artifact_stem(inv):
+    extra = ""
+    for index, arg in enumerate(inv["args"][:-1]):
+        if arg == "-C" and inv["args"][index + 1].startswith("extra-filename="):
+            extra = inv["args"][index + 1].split("=", 1)[1]
+    if inv["crate"] == "kernel_core":
+        extra = "-selfdev"
+    return f"lib{inv['crate']}{extra}"
+
+
 ENV_KEYS = {
     "OUT_DIR",
     "CARGO_CRATE_NAME",
@@ -271,6 +281,16 @@ def main():
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text("\n".join(lines) + "\n")
 
+    export_lines = []
+    for inv in invocations:
+        filename = f"{artifact_stem(inv)}.rmeta"
+        export_lines.append(shlex.join(["cp", f"{root}/deps/{filename}", f"/tmp/{filename}"]))
+    final_rlib = f"{artifact_stem(invocations[-1])}.rlib"
+    export_lines.append(shlex.join(["cp", f"{root}/deps/{final_rlib}", f"/tmp/{final_rlib}"]))
+    export_lines.append("echo ok > /tmp/kernel-core-export.ok")
+    export_path = plan_path.with_name("kernel-core-export.plan")
+    export_path.write_text("\n".join(export_lines) + "\n")
+
     archive_path = Path(args.archive)
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive_path, "w", format=tarfile.USTAR_FORMAT, dereference=True) as tar:
@@ -285,6 +305,7 @@ def main():
             info.mode = 0o755
             tar.addfile(tar_filter(info))
         tar.add(plan_path, arcname="kernel-core.plan", filter=tar_filter)
+        tar.add(export_path, arcname="kernel-core-export.plan", filter=tar_filter)
     print(f"planned {len(invocations)} crates")
     print(f"archive: {archive_path} ({archive_path.stat().st_size} bytes)")
     print(f"plan: {plan_path}")

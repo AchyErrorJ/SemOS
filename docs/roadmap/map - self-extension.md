@@ -144,7 +144,12 @@ that makes the boot switch physical.
   rlib on SemOS; both SemOS and the host compiler consume its metadata, and the
   SemOS-linked consumer prints `rlib smoke: PASS`. The encoder now writes real
   ODHT def-path maps and repeated-span offsets. `tools/run-rlib-qemu.sh` passes.
-- [ ] on-device rustc compiles `kernel-core` to a `.rlib` on the machine
+- [x] on-device rustc compiles `kernel-core` to a `.rlib` on the machine:
+  the clean, non-prefilled 58-crate QEMU harness passed on 2026-12-19 in
+  11,528 seconds. On-box metadata consumption, a 64-object SemOS Git export,
+  real `git fsck`, and host metadata consumption all passed. The guest-built
+  `libkernel_core-selfdev.rlib` SHA-256 is
+  `85f8f1e1ffd98af29097c8d41d0ccefec13024f5b429bfb5f2a38f63ede23811`.
 - [ ] full kernel image rebuilt on-device from its own source tree
 - [x] deterministic host builds: two independent clean target directories produce
   byte-identical ELF and normalized GPT image hashes; clean builds took 51 and
@@ -185,7 +190,7 @@ Resolved failures with evidence:
   rlib: a 1 GiB arena produced a 1.1 GiB artifact. The arena now belongs to the
   platform kernels (1 GiB x86_64, 128 MiB AArch64), reducing the rlib to 7.9 MiB.
   The file ceiling is 192 MiB and large positional writes avoid one full copy.
-  All 143 kernel-core tests and both architecture checks pass.
+  All 144 kernel-core tests and both architecture checks pass.
 
 ### M22b — A/B boot slots + watchdog rollback — MACHINERY DONE 2026-09-08 (QEMU)
 The non-negotiable safety net — a self-modifying OS *will* produce a broken kernel.

@@ -182,7 +182,11 @@ pub(crate) fn run_aot(tcx: TyCtxt<'_>) -> Box<OngoingCodegen> {
             match tcx.output_filenames(()).path(OutputType::Exe) {
                 OutFileName::Real(mut path) => {
                     let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
-                    path.set_file_name(alloc::format!("lib{}.rlib", crate_name));
+                    path.set_file_name(alloc::format!(
+                        "lib{}{}.rlib",
+                        crate_name,
+                        tcx.sess.opts.cg.extra_filename
+                    ));
                     OutFileName::Real(path)
                 }
                 OutFileName::Stdout => OutFileName::Stdout,

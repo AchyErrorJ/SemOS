@@ -248,16 +248,7 @@ impl CStore {
         root: &CrateRoot,
     ) -> Result<TyCtxtFeed<'tcx, CrateNum>, CrateError> {
         assert_eq!(self.metas.len(), tcx.untracked().stable_crate_ids.read().len());
-        #[cfg(target_os = "none")]
-        semos_std::println!("[metadata] intern={} id={:?}", root.name(), root.stable_crate_id());
         let num = tcx.create_crate_num(root.stable_crate_id()).map_err(|existing| {
-            #[cfg(target_os = "none")]
-            semos_std::println!(
-                "[metadata] stable-id conflict={} id={:?} existing={}",
-                root.name(),
-                root.stable_crate_id(),
-                existing
-            );
             // Check for (potential) conflicts with the local crate
             if existing == LOCAL_CRATE {
                 CrateError::SymbolConflictsCurrent(root.name())
@@ -634,15 +625,12 @@ impl CStore {
             &crate_paths
         };
 
-        let cnum_map = self.resolve_crate_deps(
-            tcx,
-            dep_root_for_errors,
-            &crate_root,
-            &metadata,
-            cnum,
-            dep_kind,
-            private_dep,
-        )?;
+        let deps = if crate_root.is_proc_macro_crate() {
+            Vec::new()
+        } else {
+            crate_root.decode_crate_deps(&metadata).collect()
+        };
+        let crate_name = crate_root.name();
 
         let raw_proc_macros = if crate_root.is_proc_macro_crate() {
             let temp_root;
@@ -659,6 +647,12 @@ impl CStore {
             None
         };
 
+        let mut initial_cnum_map = CrateNumMap::with_capacity(1 + deps.len());
+        initial_cnum_map.push(cnum);
+        for _ in 0..deps.len() {
+            initial_cnum_map.push(cnum);
+        }
+
         let crate_metadata = CrateMetadata::new(
             tcx,
             self,
@@ -666,14 +660,24 @@ impl CStore {
             crate_root,
             raw_proc_macros,
             cnum,
-            cnum_map,
+            initial_cnum_map,
             dep_kind,
             source,
             private_dep,
             host_hash,
         );
-
         self.set_crate_data(cnum, crate_metadata);
+
+        let cnum_map = self.resolve_crate_deps(
+            tcx,
+            dep_root_for_errors,
+            crate_name,
+            deps,
+            cnum,
+            dep_kind,
+            private_dep,
+        )?;
+        self.get_crate_data_mut(cnum).set_cnum_map(cnum_map);
 
         Ok(cnum)
     }
@@ -756,7 +760,9 @@ impl CStore {
         self.used_extern_options.insert(name);
         match self.maybe_resolve_crate(tcx, name, dep_kind, origin) {
             Ok(cnum) => {
-                self.set_used_recursively(cnum);
+                if self.has_crate_data(cnum) {
+                    self.set_used_recursively(cnum);
+                }
                 Some(cnum)
             }
             Err(err) => {
@@ -787,20 +793,6 @@ impl CStore {
             return Err(CrateError::NonAsciiName(name));
         }
 
-        #[cfg(target_os = "none")]
-        {
-            let origin_name = match origin {
-                CrateOrigin::IndirectDependency { .. } => "indirect",
-                CrateOrigin::Injected => "injected",
-                CrateOrigin::Extern => "extern",
-            };
-            semos_std::println!(
-                "[metadata] resolve={} origin={} existing={:?}",
-                name,
-                origin_name,
-                self.existing_match(name, origin.dep().map(|d| d.hash))
-            );
-        }
         let dep_root_for_errors = origin.dep_root_for_errors();
         let dep = origin.dep();
         let hash = dep.map(|d| d.hash);
@@ -904,39 +896,27 @@ impl CStore {
         &mut self,
         tcx: TyCtxt<'_>,
         dep_root_for_errors: &CratePaths,
-        crate_root: &CrateRoot,
-        metadata: &MetadataBlob,
+        crate_name: Symbol,
+        deps: Vec<CrateDep>,
         krate: CrateNum,
         dep_kind: CrateDepKind,
         parent_is_private: bool,
     ) -> Result<CrateNumMap, CrateError> {
         debug!(
             "resolving deps of external crate `{}` with dep root `{}`",
-            crate_root.name(),
+            crate_name,
             dep_root_for_errors.name
         );
-        if crate_root.is_proc_macro_crate() {
-            return Ok(CrateNumMap::new());
-        }
 
         // The map from crate numbers in the crate we're resolving to local crate numbers.
         // We map 0 and all other holes in the map to our parent crate. The "additional"
         // self-dependencies should be harmless.
-        let deps = crate_root.decode_crate_deps(metadata);
         let mut crate_num_map = CrateNumMap::with_capacity(1 + deps.len());
         crate_num_map.push(krate);
         for dep in deps {
-            #[cfg(target_os = "none")]
-            semos_std::println!(
-                "[metadata] dep {} -> {} hash={} extra={}",
-                crate_root.name(),
-                dep.name,
-                dep.hash,
-                dep.extra_filename
-            );
             info!(
                 "resolving dep `{}`->`{}` hash: `{}` extra filename: `{}` private {}",
-                crate_root.name(),
+                crate_name,
                 dep.name,
                 dep.hash,
                 dep.extra_filename,
