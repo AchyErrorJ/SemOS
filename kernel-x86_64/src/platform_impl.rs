@@ -244,7 +244,19 @@ impl Platform for X86Platform {
             }
             (*contexts)[slot].cr3 = 0; // detach regardless
             if !shared {
+                crate::serial::_print(format_args!(
+                    "[address-space] reap slot={} cr3=0x{:x} public_free={}\n",
+                    slot,
+                    dying_cr3,
+                    crate::memory::free_frames(kernel_core::memory::SecurityTier::Public)
+                ));
                 crate::context::destroy_address_space(dying_cr3);
+                crate::serial::_print(format_args!(
+                    "[address-space] destroyed slot={} cr3=0x{:x} public_free={}\n",
+                    slot,
+                    dying_cr3,
+                    crate::memory::free_frames(kernel_core::memory::SecurityTier::Public)
+                ));
             }
         }
     }
@@ -947,6 +959,14 @@ impl Platform for X86Platform {
                     return false; // pool OOM
                 }
             };
+            if page == start && (size >= (16 << 20) || crate::memory::free_frames(SecurityTier::Public) < 4096) {
+                crate::serial::_print(format_args!(
+                    "[mmap] page=0x{:x} size={} public_free={}\n",
+                    page,
+                    size,
+                    crate::memory::free_frames(SecurityTier::Public)
+                ));
+            }
             // Zero the frame before exposing it to user space (no info leak).
             unsafe {
                 let virt = crate::paging::phys_to_virt(frame);

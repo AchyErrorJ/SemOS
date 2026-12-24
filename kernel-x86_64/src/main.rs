@@ -276,8 +276,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     keyboard::init();
     println!();
 
-    println!("[*] Scanning PCI bus 0...");
-    pci::print_bus_0();
+    println!("[*] Scanning all PCI buses...");
+    pci::print_all_buses();
     println!();
 
     println!("[*] Probing Intel integrated graphics (read-only)...");
@@ -342,10 +342,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     println!("[*] Probing NVMe controller...");
-    if nvme::init() {
-        if nvme::register_with_kernel_core() {
-            println!("[nvme] registered with driver registry as 'nvme0'");
-        }
+    if nvme::init_and_register() {
+        println!("[nvme] registered with driver registry as 'nvme0'");
     }
     println!();
 
@@ -392,10 +390,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             if e1000e::register_with_kernel_core() {
                 println!("[net] Intel NIC registered with driver registry as 'e1000e0'");
                 if let Some(nd) = kernel_core::drivers::registry::get_net("e1000e0") {
-                    if kernel_core::net::init(nd) {
-                        // Real Ethernet cannot use QEMU SLIRP's fallback
-                        // 10.0.2.15 address. Start DHCP immediately; the static
-                        // config remains only until a lease arrives.
+                    if kernel_core::net::init_with_ipconfig(
+                        nd,
+                        kernel_core::net::Ipv4Address::new(192, 168, 68, 250),
+                        24,
+                        kernel_core::net::Ipv4Address::new(192, 168, 68, 113),
+                        kernel_core::net::Ipv4Address::new(192, 168, 68, 113),
+                    ) {
+                        // Diagnostic builds use a static LAN address so netlog
+                        // cannot be blocked by a failed DHCP lease. DHCP still
+                        // replaces this configuration if a lease arrives.
                         if kernel_core::net::start_dhcp() {
                             println!("[e1000e] DHCP client started (run `netinfo` after link-up)");
                         }
@@ -667,6 +671,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     static SEMOS_RUSTC_ELF: &[u8] = include_bytes!(
         "../../user-programs/semos-rustc/target/x86_64-unknown-none/release/semos-rustc"
     );
+    #[cfg(feature = "autocompile")]
+    static SEMOS_KERNEL_LINK_ELF: &[u8] = include_bytes!(
+        "../../user-programs/semos-kernel-link/target/x86_64-unknown-none/release/semos-kernel-link"
+    );
     // DEMO 80 input source: a trivial no_std/no_main Rust program. The
     // SemOS-resident semos-rustc compiles this to /tmp/hello.elf which
     // SYS_SPAWN can then load.
@@ -817,6 +825,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             println!("    Registered semos-rustc.elf ({} bytes, M27 Phase 5b iter 5: rustc-on-SemOS)", SEMOS_RUSTC_ELF.len());
         } else {
             println!("    [WARN] failed to register semos-rustc.elf");
+        }
+        if fs.add("semos-kernel-link.elf", kernel_core::fs::ramfs::FileType::Executable, SEMOS_KERNEL_LINK_ELF) {
+            println!("    Registered semos-kernel-link.elf ({} bytes, native kernel linker)", SEMOS_KERNEL_LINK_ELF.len());
+        } else {
+            println!("    [WARN] failed to register semos-kernel-link.elf");
         }
         if fs.add("hello.rs", kernel_core::fs::ramfs::FileType::Regular, HELLO_RS_SOURCE) {
             println!("    Registered hello.rs ({} bytes, DEMO 80 source)", HELLO_RS_SOURCE.len());
@@ -1207,6 +1220,13 @@ fn init_loader_task() {
         match crate::context::spawn_task("kernel-core-test", kernel_core_test_task) {
             Some(slot) => println!("[kernel-core-test] feeder task in slot {}", slot),
             None => println!("[kernel-core-test] could not spawn feeder task"),
+        }
+    }
+    #[cfg(feature = "kernel-image-test")]
+    {
+        match crate::context::spawn_task("kernel-image-test", kernel_image_test_task) {
+            Some(slot) => println!("[kernel-image-test] feeder task in slot {}", slot),
+            None => println!("[kernel-image-test] could not spawn feeder task"),
         }
     }
 
@@ -1752,6 +1772,97 @@ fn kernel_core_test_task() {
     loop {
         let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
     }
+}
+
+#[cfg(feature = "kernel-image-test")]
+fn kernel_image_test_task() {
+    use kernel_core::fs::paths::Namespace;
+    use kernel_core::syscall::{dispatch, numbers::SYS_SLEEP};
+
+    const IMAGE: &str = "/tmp/semantic-os-x86_64-onbox";
+
+    fn push(command: &str) {
+        for &byte in command.as_bytes() {
+            tty::input_push(byte);
+        }
+    }
+    fn wait_for(path: &str, seconds: usize) -> bool {
+        for elapsed in 0..seconds {
+            if Namespace::resolve(path).is_ok() {
+                return true;
+            }
+            if elapsed != 0 && elapsed % 300 == 0 {
+                println!("[kernel-image-test] waiting for {} after {}s", path, elapsed);
+            }
+            let _ = dispatch(SYS_SLEEP, 62, 0, 0, 0);
+        }
+        Namespace::resolve(path).is_ok()
+    }
+    fn park() -> ! {
+        loop {
+            let _ = dispatch(SYS_SLEEP, 62 * 60, 0, 0, 0);
+        }
+    }
+
+    let _ = dispatch(SYS_SLEEP, 10 * 62, 0, 0, 0);
+    let command = alloc::format!(
+        "source fetch http://10.0.2.2:8000/semos-kernel-image-source.tar {} && echo ok > /tmp/kernel-image-source.ok\n",
+        option_env!("SEMOS_SOURCE_TEST_HASH").unwrap_or("missing")
+    );
+    push(&command);
+    if !wait_for("/tmp/kernel-image-source.ok", 1200) {
+        println!("[kernel-image-test] SOURCE_IMPORT_FAIL");
+        park();
+    }
+    let command = alloc::format!(
+        "source fetch http://10.0.2.2:8000/semos-kernel-image-runtime.tar {} && echo ok > /tmp/kernel-image-runtime.ok\n",
+        option_env!("SEMOS_RUNTIME_TEST_HASH").unwrap_or("missing")
+    );
+    push(&command);
+    if !wait_for("/tmp/kernel-image-runtime.ok", 600) {
+        println!("[kernel-image-test] RUNTIME_IMPORT_FAIL");
+        park();
+    }
+
+    let command = alloc::format!(
+        "source fetch http://10.0.2.2:8000/semos-kernel-image-checkpoint.tar {} && echo ok > /tmp/kernel-image-checkpoint.ok\n",
+        option_env!("SEMOS_CHECKPOINT_TEST_HASH").unwrap_or("missing")
+    );
+    push(&command);
+    if !wait_for("/tmp/kernel-image-checkpoint.ok", 600) {
+        println!("[kernel-image-test] CHECKPOINT_IMPORT_FAIL");
+        park();
+    }
+
+    println!("[kernel-image-test] inputs verified; starting 79-crate build");
+    let _ = Namespace::unlink(IMAGE);
+    let started = kernel_core::platform::ticks();
+    push("source run /src/kernel-image-resume.plan && echo ok > /tmp/kernel-image-plan.ok && echo KERNEL_IMAGE_BUILD_PASS || echo KERNEL_IMAGE_BUILD_FAIL\n");
+    if !wait_for("/tmp/kernel-image-plan.ok", 8 * 60 * 60) {
+        println!("[kernel-image-test] BUILD_TIMEOUT");
+        park();
+    }
+    println!(
+        "[kernel-image-test] crates compiled after {} ticks; starting native link",
+        kernel_core::platform::ticks().saturating_sub(started)
+    );
+    push("source run /src/kernel-image-link.plan && echo ok > /tmp/kernel-image-link.ok && echo KERNEL_IMAGE_LINK_PASS || echo KERNEL_IMAGE_LINK_FAIL\n");
+    if !wait_for("/tmp/kernel-image-link.ok", 60 * 60) {
+        println!("[kernel-image-test] LINK_TIMEOUT");
+        park();
+    }
+
+    push("cp /tmp/semantic-os-x86_64-onbox /checkpoint/semantic-os-x86_64-onbox\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    push("sem-git commit /checkpoint export onbox kernel image && echo ok > /tmp/kernel-image-git.ok || echo KERNEL_IMAGE_GIT_FAIL\n");
+    if !wait_for("/tmp/kernel-image-git.ok", 1200) {
+        println!("KERNEL_IMAGE_GIT_FAIL");
+        park();
+    }
+    push("sem-git log /checkpoint\n");
+    let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
+    println!("[kernel-image-test] script complete");
+    park();
 }
 
 /// `--features greet93-test` feeder: the DEMO 93 two-boot state machine.
@@ -4237,10 +4348,58 @@ pub(crate) fn persist_disk() -> Option<&'static dyn kernel_core::drivers::BlockD
         let Some(dev) = kernel_core::drivers::registry::get_block(name) else {
             continue;
         };
+        crate::println!(
+            "    SemOS state: probing {} ({}x{}-byte blocks)",
+            name,
+            dev.block_count(),
+            dev.block_size()
+        );
+        let mut header = [0u8; 512];
+        let header_read = kernel_core::drivers::partition::read_gpt_header(dev, &mut header);
+        if header_read.is_ok() {
+            crate::println!(
+                "    SemOS state: {} GPT header magic={:?} entries_lba={} count={} entry_size={}",
+                name,
+                &header[0..8],
+                u64::from_le_bytes(header[72..80].try_into().unwrap_or([0; 8])),
+                u32::from_le_bytes(header[80..84].try_into().unwrap_or([0; 4])),
+                u32::from_le_bytes(header[84..88].try_into().unwrap_or([0; 4])),
+            );
+        } else {
+            crate::println!("    SemOS state: {} GPT header read failed", name);
+        }
+        if header_read.is_ok() && dev.block_size() == 512 {
+            let entries_lba = u64::from_le_bytes(header[72..80].try_into().unwrap_or([0; 8]));
+            let entry_size = u32::from_le_bytes(header[84..88].try_into().unwrap_or([0; 4]));
+            if entry_size == 128 && entries_lba >= 2 {
+                let mut entries = [0u8; 512];
+                if dev.read_blocks(entries_lba, &mut entries).is_ok() {
+                    for index in 0..4usize {
+                        let start = index * 128;
+                        let entry = &entries[start..start + 128];
+                        let mut entry_name = [0u8; 16];
+                        for (output, pair) in entry_name.iter_mut().zip(entry[56..88].chunks_exact(2)) {
+                            *output = pair[0];
+                        }
+                        crate::println!(
+                            "    SemOS state: {} entry {} name={:?} first={} last={}",
+                            name,
+                            index,
+                            entry_name,
+                            u64::from_le_bytes(entry[32..40].try_into().unwrap_or([0; 8])),
+                            u64::from_le_bytes(entry[40..48].try_into().unwrap_or([0; 8])),
+                        );
+                    }
+                } else {
+                    crate::println!("    SemOS state: {} GPT entry read failed", name);
+                }
+            }
+        }
         let Some((first, blocks)) = kernel_core::drivers::partition::find_named_partition(
             dev,
             kernel_core::drivers::partition::SEMOS_STATE_PART_NAME,
         ) else {
+            crate::println!("    SemOS state: {} has no readable SEMOS_STATE GPT entry", name);
             continue;
         };
         let partition = kernel_core::drivers::partition::PartitionBlock::new(dev, first, blocks)?;

@@ -52,6 +52,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SEMOS_BUILD_TAG");
     println!("cargo:rerun-if-env-changed=SEMOS_BUILD_DATE");
     println!("cargo:rerun-if-env-changed=SEMOS_SOURCE_TEST_HASH");
+    println!("cargo:rerun-if-env-changed=SEMOS_NETLOG_TARGET");
     let tag = env::var("SEMOS_BUILD_TAG")
         .ok()
         .filter(|s| !s.trim().is_empty())

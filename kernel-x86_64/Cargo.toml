@@ -43,6 +43,9 @@ rlib-test = ["autocompile", "net-extra"]
 # `kernel-core-test`: import and compile the full kernel-core crate graph,
 # consume its metadata, and export the resulting rlib for host verification.
 kernel-core-test = ["autocompile", "net-extra"]
+# `kernel-image-test`: compile and link the complete x86_64 kernel on SemOS,
+# then export the ELF for host packaging and an independent UEFI boot.
+kernel-image-test = ["autocompile", "net-extra"]
 # `git-test`: SemOS-native loose-object history, deferred/catch-up push, and
 # SemFS reboot persistence. The host runs real git fsck/log on the mirror.
 git-test = []

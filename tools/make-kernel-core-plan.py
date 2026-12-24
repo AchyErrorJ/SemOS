@@ -5,19 +5,23 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 
 REPO = Path(__file__).resolve().parent.parent
 KERNEL_CORE = REPO / "kernel-core"
+KERNEL_X86 = REPO / "kernel-x86_64"
 WORK = Path("/tmp/semos-kernel-serial-plan")
 LOG = Path("/tmp/semos-kernel-serial-plan.log")
+IMAGE_MODE = False
 SYSROOT_CRATES = {"core", "alloc", "compiler_builtins"}
 
 
 def build_plan_log(skip_cargo):
     if skip_cargo:
         return
+    shutil.rmtree(WORK, ignore_errors=True)
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(WORK)
     env["RUSTFLAGS"] = '--cfg curve25519_dalek_backend="serial" --cfg polyval_force_soft'
@@ -32,7 +36,7 @@ def build_plan_log(skip_cargo):
                 "x86_64-unknown-none",
                 "-vv",
             ],
-            cwd=KERNEL_CORE,
+            cwd=KERNEL_X86 if IMAGE_MODE else KERNEL_CORE,
             env=env,
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -61,7 +65,7 @@ def parse_invocations():
                 env[key] = match.group(1).strip("'\"")
         source = Path(next(arg for arg in args if arg.endswith(".rs")))
         if not source.is_absolute():
-            source = KERNEL_CORE / source
+            source = (KERNEL_X86 if IMAGE_MODE else KERNEL_CORE) / source
         if "CARGO_MANIFEST_DIR" in env:
             package = Path(env["CARGO_MANIFEST_DIR"])
         else:
@@ -79,12 +83,21 @@ def parse_invocations():
                 "package_name": package.name,
             }
         )
-    if not invocations or invocations[-1]["crate"] != "kernel_core":
-        raise RuntimeError("build plan does not end in kernel_core")
+    expected = "semantic_os_x86_64" if IMAGE_MODE else "kernel_core"
+    if not invocations or invocations[-1]["crate"] != expected:
+        raise RuntimeError(f"build plan does not end in {expected}")
     return invocations
 
 
 def mapped_package(inv, root):
+    if IMAGE_MODE:
+        try:
+            relative = inv["package"].relative_to(REPO)
+        except ValueError:
+            pass
+        else:
+            if relative.parts[0] in {"kernel-x86_64", "tools"}:
+                return f"{root}/{relative}"
     return f"{root}/registry/{inv['package_name']}"
 
 
@@ -107,6 +120,8 @@ def mapped_artifact(value, root):
     name = Path(value).name
     if name.endswith(".rlib"):
         name = name[:-5] + ".rmeta"
+    if IMAGE_MODE and name.startswith("libkernel_core-"):
+        name = "libkernel_core-selfdev.rmeta"
     if name.startswith("libcompiler_builtins-"):
         return f"/sysroot/{name}"
     return f"{root}/deps/{name}"
@@ -131,17 +146,23 @@ def rustc_command(inv, root):
             index += 1
         elif arg in {"--error-format", "--json"}:
             index += 2
-        elif arg in {"--extern", "-L", "--out-dir", "--emit", "--edition", "-C", "-Z"}:
+        elif arg in {"--extern", "--crate-type", "-L", "--out-dir", "--emit", "--edition", "-C", "-Z"}:
             value = args[index + 1]
             index += 2
             if arg == "-Z":
                 continue
             if arg == "--edition":
                 command.extend([arg, value])
+            elif arg == "--crate-type":
+                if IMAGE_MODE and inv["crate"] == "semantic_os_x86_64":
+                    value = "lib"
+                command.extend([arg, value])
             elif arg == "--extern":
                 if value.startswith("noprelude:"):
                     continue
                 name, path = value.split("=", 1)
+                if IMAGE_MODE and inv["crate"] == "x86_64" and name in {"dep_const_fn", "rustversion"}:
+                    continue
                 crate = name.rsplit("_core", 1)[0] if name == "ecdsa_core" else name
                 if crate in SYSROOT_CRATES:
                     continue
@@ -155,12 +176,14 @@ def rustc_command(inv, root):
             elif (
                 arg == "-C"
                 and value.startswith("extra-filename=")
-                and inv["crate"] == "kernel_core"
+                and inv["crate"] in {"kernel_core", "semantic_os_x86_64"}
             ):
                 # The final artifact is consumed by both acceptance harnesses.
                 # Keep its path stable as kernel-core changes; dependency
                 # filenames retain Cargo's hashes.
                 command.extend([arg, "extra-filename=-selfdev"])
+            elif IMAGE_MODE and arg == "-C" and value == "lto":
+                continue
             elif arg == "-C" and (value.startswith("opt-level=") or value == "linker-plugin-lto"):
                 if value.startswith("opt-level="):
                     command.extend([arg, "opt-level=0"])
@@ -172,6 +195,16 @@ def rustc_command(inv, root):
     if "polyval_force_soft" not in command:
         command.extend(["--cfg", "polyval_force_soft"])
     return shlex.join(command)
+
+
+def artifact_stem(inv):
+    extra = ""
+    for index, arg in enumerate(inv["args"][:-1]):
+        if arg == "-C" and inv["args"][index + 1].startswith("extra-filename="):
+            extra = inv["args"][index + 1].split("=", 1)[1]
+    if inv["crate"] in {"kernel_core", "semantic_os_x86_64"}:
+        extra = "-selfdev"
+    return f"lib{inv['crate']}{extra}"
 
 
 ENV_KEYS = {
@@ -216,6 +249,23 @@ def macro_prelude_source(path):
     return text.encode()
 
 
+def no_proc_macro_source(path):
+    output = []
+    make_const = False
+    for line in path.read_text().splitlines():
+        stripped = line.strip()
+        if stripped in {'use dep_const_fn::const_fn;', '#[const_fn(cfg(not(feature = "memory_encryption")))]'}:
+            continue
+        if stripped.startswith('#[rustversion::attr('):
+            make_const = True
+            continue
+        if make_const:
+            line = line.replace(' fn ', ' const fn ', 1).replace('unsafe const fn', 'const unsafe fn')
+            make_const = False
+        output.append(line)
+    return ('\n'.join(output) + '\n').encode()
+
+
 def add_package_files(tar, inv):
     package = inv["package"]
     for path in sorted(package.rglob("*")):
@@ -224,15 +274,21 @@ def add_package_files(tar, inv):
         relative = path.relative_to(package)
         if relative.parts[0] in {"target", ".git"}:
             continue
-        arcname = f"registry/{package.name}/{relative}"
-        if path == inv["source"]:
+        if IMAGE_MODE:
+            arcname = f"{mapped_package(inv, '/src')}/".removeprefix("/src/") + str(relative)
+        else:
+            arcname = f"registry/{package.name}/{relative}"
+        if IMAGE_MODE and package.name == "x86_64-0.15.4" and path.suffix == ".rs":
+            contents = no_proc_macro_source(path)
+        elif path == inv["source"]:
             contents = macro_prelude_source(path)
-            info = tarfile.TarInfo(arcname)
-            info.mode = 0o644
-            info.size = len(contents)
-            tar.addfile(tar_filter(info), fileobj=io.BytesIO(contents))
         else:
             tar.add(path, arcname=arcname, recursive=False, filter=tar_filter)
+            continue
+        info = tarfile.TarInfo(arcname)
+        info.mode = 0o644
+        info.size = len(contents)
+        tar.addfile(tar_filter(info), fileobj=io.BytesIO(contents))
     if "OUT_DIR" in inv["env"]:
         out_dir = Path(inv["env"]["OUT_DIR"])
         if out_dir.is_dir():
@@ -240,6 +296,22 @@ def add_package_files(tar, inv):
                 if path.is_file():
                     relative = path.relative_to(out_dir)
                     tar.add(path, arcname=f"out/{package.name}/{relative}", recursive=False, filter=tar_filter)
+
+
+def add_image_assets(tar):
+    pattern = re.compile(r'include_(?:bytes|str)!\(\s*"([^"]+)"')
+    seen = set()
+    for source in sorted((KERNEL_X86 / "src").rglob("*.rs")):
+        for match in pattern.finditer(source.read_text()):
+            path = (source.parent / match.group(1)).resolve()
+            if path in seen or not path.is_file():
+                continue
+            try:
+                arcname = path.relative_to(REPO)
+            except ValueError:
+                continue
+            tar.add(path, arcname=str(arcname), recursive=False, filter=tar_filter)
+            seen.add(path)
 
 
 def tar_filter(info):
@@ -252,26 +324,45 @@ def tar_filter(info):
 
 
 def main():
+    global IMAGE_MODE, WORK, LOG
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-cargo", action="store_true")
+    parser.add_argument("--kernel-image", action="store_true")
     parser.add_argument("--root", default="/src")
-    parser.add_argument("--archive", default=str(REPO / "out/semos-kernel-core-source.tar"))
-    parser.add_argument("--plan", default=str(REPO / "out/kernel-core.plan"))
+    parser.add_argument("--archive")
+    parser.add_argument("--plan")
     args = parser.parse_args()
+    IMAGE_MODE = args.kernel_image
+    if IMAGE_MODE:
+        WORK = Path("/tmp/semos-kernel-image-serial-plan")
+        LOG = Path("/tmp/semos-kernel-image-serial-plan.log")
     build_plan_log(args.skip_cargo)
     invocations = parse_invocations()
     root = args.root.rstrip("/")
+    plan_name = "kernel-image" if IMAGE_MODE else "kernel-core"
     lines = []
     for index, inv in enumerate(invocations, 1):
-        lines.append(f"echo [kernel-core-plan] {index}/{len(invocations)} {inv['crate']}")
+        lines.append(f"echo [{plan_name}-plan] {index}/{len(invocations)} {inv['crate']}")
         lines.extend(env_commands(inv, root))
         lines.append(rustc_command(inv, root))
-    lines.append("echo KERNEL_CORE_BUILD_PASS")
-    plan_path = Path(args.plan)
+    lines.append(f"echo {plan_name.upper().replace('-', '_')}_BUILD_PASS")
+    plan_path = Path(args.plan) if args.plan else REPO / "out" / f"{plan_name}.plan"
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text("\n".join(lines) + "\n")
 
-    archive_path = Path(args.archive)
+    export_lines = []
+    for inv in invocations:
+        extension = "rlib" if IMAGE_MODE else "rmeta"
+        filename = f"{artifact_stem(inv)}.{extension}"
+        export_lines.append(shlex.join(["cp", f"{root}/deps/{filename}", f"/tmp/{filename}"]))
+    if not IMAGE_MODE:
+        final_rlib = f"{artifact_stem(invocations[-1])}.rlib"
+        export_lines.append(shlex.join(["cp", f"{root}/deps/{final_rlib}", f"/tmp/{final_rlib}"]))
+    export_lines.append(f"echo ok > /tmp/{plan_name}-export.ok")
+    export_path = plan_path.with_name(f"{plan_name}-export.plan")
+    export_path.write_text("\n".join(export_lines) + "\n")
+
+    archive_path = Path(args.archive) if args.archive else REPO / "out" / f"semos-{plan_name}-source.tar"
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive_path, "w", format=tarfile.USTAR_FORMAT, dereference=True) as tar:
         seen = set()
@@ -279,12 +370,15 @@ def main():
             if inv["package"] not in seen:
                 add_package_files(tar, inv)
                 seen.add(inv["package"])
+        if IMAGE_MODE:
+            add_image_assets(tar)
         for directory in ["deps", "out"]:
             info = tarfile.TarInfo(directory)
             info.type = tarfile.DIRTYPE
             info.mode = 0o755
             tar.addfile(tar_filter(info))
-        tar.add(plan_path, arcname="kernel-core.plan", filter=tar_filter)
+        tar.add(plan_path, arcname=f"{plan_name}.plan", filter=tar_filter)
+        tar.add(export_path, arcname=f"{plan_name}-export.plan", filter=tar_filter)
     print(f"planned {len(invocations)} crates")
     print(f"archive: {archive_path} ({archive_path.stat().st_size} bytes)")
     print(f"plan: {plan_path}")

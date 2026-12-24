@@ -321,22 +321,46 @@ impl<'a> Fat32<'a> {
             }
         }
         if gpt {
-            // GPT header at LBA 1; entries are 128 bytes, 4 per sector.
+            // GPT header at LBA 1; entries may be larger than one sector.
             let mut hdr = [0u8; SECTOR];
             if dev.read_blocks(1, &mut hdr).is_ok() && &hdr[0..8] == b"EFI PART" {
                 let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
                 let count = u32::from_le_bytes(hdr[80..84].try_into().unwrap()).min(128);
                 let entsz = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
-                if entsz == 128 {
+                if entsz >= 128 && entsz <= 4096 && entsz % 128 == 0 {
                     let mut i = 0u32;
                     while i < count && n < part_lbas.len() {
-                        let lba = entries_lba + (i as u64 * entsz as u64) / SECTOR as u64;
-                        let off = (i as usize * entsz) % SECTOR;
-                        let mut sec = [0u8; SECTOR];
-                        if dev.read_blocks(lba, &mut sec).is_err() {
+                        let entry_byte = entries_lba
+                            .saturating_mul(SECTOR as u64)
+                            .saturating_add((i as u64).saturating_mul(entsz as u64));
+                        let first_lba = entry_byte / SECTOR as u64;
+                        let offset = (entry_byte % SECTOR as u64) as usize;
+                        let last_byte = entry_byte.saturating_add(entsz as u64);
+                        let sectors_per_block = if dev.block_size() >= SECTOR {
+                            dev.block_size() / SECTOR
+                        } else {
+                            return Err(MountLabelError::NotFat32);
+                        };
+                        let last_block = last_byte / dev.block_size() as u64;
+                        if last_block >= dev.block_count() {
                             return Err(MountLabelError::NotFat32);
                         }
-                        let ent = &sec[off..off + entsz];
+                        let mut ent = [0u8; 4096];
+                        let first_len = (SECTOR - offset).min(entsz);
+                        let mut sec = [0u8; SECTOR];
+                        if dev.read_blocks(first_lba, &mut sec).is_err() {
+                            return Err(MountLabelError::NotFat32);
+                        }
+                        ent[..first_len].copy_from_slice(&sec[offset..offset + first_len]);
+                        if first_len < entsz {
+                            let mut sec = [0u8; SECTOR];
+                            if dev.read_blocks(first_lba + 1, &mut sec).is_err() {
+                                return Err(MountLabelError::NotFat32);
+                            }
+                            let second_len = entsz - first_len;
+                            ent[first_len..first_len + second_len]
+                                .copy_from_slice(&sec[..second_len]);
+                        }
                         if ent[0..16].iter().any(|&b| b != 0) {
                             part_lbas[n] = Some(u64::from_le_bytes(
                                 ent[32..40].try_into().unwrap(),

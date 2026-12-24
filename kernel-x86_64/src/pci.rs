@@ -140,6 +140,22 @@ pub fn find_first(vendor: u16, device: u16) -> Option<Location> {
     None
 }
 
+/// Find the first device on any PCI bus matching a vendor/device pair.
+pub fn find_first_any_bus(vendor: u16, device: u16) -> Option<Location> {
+    for bus in 0..=u8::MAX {
+        for slot in 0..32u8 {
+            let loc0 = Location { bus, slot, func: 0 };
+            if loc0.vendor_id() == 0xFFFF {
+                continue;
+            }
+            if loc0.vendor_id() == vendor && loc0.device_id() == device {
+                return Some(loc0);
+            }
+        }
+    }
+    None
+}
+
 /// Read the (class, subclass, prog_if) triple for a device. These live in the
 /// upper 3 bytes of the DWORD at offset 0x08 (revision is the low byte).
 pub fn class_triple(loc: Location) -> (u8, u8, u8) {
@@ -182,6 +198,60 @@ pub fn find_by_class(class: u8, subclass: u8, prog_if: u8) -> Option<Location> {
         }
     }
     None
+}
+
+/// Return every PCI device matching a class triple in ascending bus order.
+pub fn find_by_class_any_bus(class: u8, subclass: u8, prog_if: u8) -> Option<Location> {
+    for bus in 0..=u8::MAX {
+        for slot in 0..32u8 {
+            let loc0 = Location { bus, slot, func: 0 };
+            if loc0.vendor_id() == 0xFFFF {
+                continue;
+            }
+            if class_triple(loc0) == (class, subclass, prog_if) {
+                return Some(loc0);
+            }
+            let header_type = (read_u32(bus, slot, 0, 0x0C) >> 16) as u8;
+            if header_type & 0x80 == 0 {
+                continue;
+            }
+            for func in 1..8u8 {
+                let loc = Location { bus, slot, func };
+                if loc.vendor_id() == 0xFFFF {
+                    continue;
+                }
+                if class_triple(loc) == (class, subclass, prog_if) {
+                    return Some(loc);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn locations_by_class_any_bus(
+    class: u8,
+    subclass: u8,
+    prog_if: u8,
+    mut callback: impl FnMut(Location),
+) {
+    for bus in 0..=u8::MAX {
+        for slot in 0..32u8 {
+            for func in 0..8u8 {
+                let location = Location { bus, slot, func };
+                if location.vendor_id() == 0xFFFF {
+                    if func == 0 { break; }
+                    continue;
+                }
+                if class_triple(location) == (class, subclass, prog_if) {
+                    callback(location);
+                }
+                if func == 0 && (read_u32(bus, slot, 0, 0x0C) >> 16) & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Read a 64-bit MMIO BAR pair (BAR0 low + BAR1 high), masking the type bits.
@@ -235,4 +305,49 @@ pub fn print_bus_0() {
         }
     }
     crate::println!("    {} PCI devices on bus 0", count);
+}
+
+/// Print a compact summary of every device on every PCI bus. This shows the
+/// effective topology on real hardware while recursive bridge discovery is
+/// still absent.
+pub fn print_all_buses() {
+    let mut count = 0;
+    for bus in 0..=u8::MAX {
+        for slot in 0..32u8 {
+            let loc0 = Location { bus, slot, func: 0 };
+            if loc0.vendor_id() == 0xFFFF {
+                continue;
+            }
+            print_location(loc0);
+            count += 1;
+            let header_type = (read_u32(bus, slot, 0, 0x0C) >> 16) as u8;
+            if header_type & 0x80 == 0 {
+                continue;
+            }
+            for func in 1..8u8 {
+                let loc = Location { bus, slot, func };
+                if loc.vendor_id() == 0xFFFF {
+                    continue;
+                }
+                print_location(loc);
+                count += 1;
+            }
+        }
+    }
+    crate::println!("    {} PCI devices on all buses", count);
+}
+
+fn print_location(loc: Location) {
+    let (c, sc, pi) = class_triple(loc);
+    crate::println!(
+        "    PCI {:02X}:{:02X}.{}  ven=0x{:04X} dev=0x{:04X} class={:02X}/{:02X}/{:02X}",
+        loc.bus,
+        loc.slot,
+        loc.func,
+        loc.vendor_id(),
+        loc.device_id(),
+        c,
+        sc,
+        pi
+    );
 }

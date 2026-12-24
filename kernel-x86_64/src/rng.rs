@@ -25,8 +25,6 @@
 //! up — Intel's published guidance is "retry up to 10 times" which is
 //! what we use.
 
-use core::arch::x86_64::_rdrand64_step;
-
 /// Number of times to retry RDRAND if it reports failure for a single
 /// word. Intel's "Digital Random Number Generator Software
 /// Implementation Guide" recommends 10.
@@ -46,11 +44,17 @@ pub fn fill_bytes(buf: &mut [u8]) -> Result<(), ()> {
         let mut value: u64 = 0;
         let mut retries = RDRAND_RETRIES;
         let ok = loop {
-            // SAFETY: `_rdrand64_step` is the standard wrapper around
-            // the RDRAND instruction. It writes a u64 into `*out` and
-            // returns 1 on success / 0 on transient failure.
-            let r = unsafe { _rdrand64_step(&mut value) };
-            if r == 1 { break true; }
+            let success: u8;
+            unsafe {
+                core::arch::asm!(
+                    "rdrand {0}",
+                    "setc {1}",
+                    out(reg) value,
+                    out(reg_byte) success,
+                    options(nomem, nostack),
+                );
+            }
+            if success == 1 { break true; }
             retries -= 1;
             if retries == 0 { break false; }
         };

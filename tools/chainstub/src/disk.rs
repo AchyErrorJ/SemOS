@@ -236,15 +236,17 @@ impl<'a> Media<'a> {
             return None;
         }
         let offset = self.absolute_offset(slot_base(slot) * SECTOR as u64, image.len).ok()?;
-        if offset % self.block_size as u64 != 0 {
-            return None;
-        }
         let bs = self.block_size as u64;
+        let capacity = align_down(scratch.len() as u64, bs).max(bs);
         let mut hasher = Sha256::new();
         let mut done = 0u64;
         while done < image.len {
             let remaining = image.len - done;
-            let transfer = align_up(remaining, bs).min(scratch.len() as u64) as usize;
+            let logical = remaining.min(capacity) as usize;
+            let transfer = usize::try_from(align_up(logical as u64, bs)).ok()?;
+            if transfer > scratch.len() {
+                return None;
+            }
             let media_lba = (offset + done) / bs;
             if self
                 .block
@@ -256,7 +258,6 @@ impl<'a> Media<'a> {
             if done == 0 && scratch.get(0..4)? != b"\x7fELF" {
                 return None;
             }
-            let logical = remaining.min(transfer as u64) as usize;
             hasher.update(&scratch[..logical]);
             done += logical as u64;
         }
@@ -268,26 +269,36 @@ impl<'a> Media<'a> {
         st: &SystemTable<Boot>,
         slot: u8,
         image: SlotImage,
+        scratch: &mut [u8],
     ) -> Option<&'static mut [u8]> {
         if !image.is_valid() {
             return None;
         }
         let offset = self.absolute_offset(slot_base(slot) * SECTOR as u64, image.len).ok()?;
         let bs = self.block_size as u64;
-        if offset % bs != 0 {
-            return None;
-        }
-        let padded = usize::try_from(align_up(image.len, bs)).ok()?;
-        let pages = (padded + 4095) / 4096;
+        let pages = usize::try_from(image.len).ok()?.div_ceil(4096);
         let ptr = st
             .boot_services()
             .allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
             .ok()? as *mut u8;
-        let bytes = unsafe { slice::from_raw_parts_mut(ptr, padded) };
-        self.block
-            .read_blocks(self.media_id, offset / bs, bytes)
-            .ok()?;
-        Some(&mut bytes[..image.len as usize])
+        let bytes = unsafe { slice::from_raw_parts_mut(ptr, image.len as usize) };
+        let capacity = align_down(scratch.len() as u64, bs).max(bs);
+        let mut done = 0u64;
+        while done < image.len {
+            let logical = (image.len - done).min(capacity) as usize;
+            let transfer = usize::try_from(align_up(logical as u64, bs)).ok()?;
+            if transfer > scratch.len() {
+                return None;
+            }
+            let media_lba = (offset + done) / bs;
+            self.block
+                .read_blocks(self.media_id, media_lba, &mut scratch[..transfer])
+                .ok()?;
+            let start = usize::try_from(done).ok()?;
+            bytes[start..start + logical].copy_from_slice(&scratch[..logical]);
+            done += logical as u64;
+        }
+        Some(bytes)
     }
 }
 
@@ -328,6 +339,10 @@ fn state_name_matches(raw: &[u8]) -> bool {
 
 const fn align_up(value: u64, alignment: u64) -> u64 {
     (value + alignment - 1) / alignment * alignment
+}
+
+const fn align_down(value: u64, alignment: u64) -> u64 {
+    value / alignment * alignment
 }
 
 const _: () = assert!(DROP_ZONE_LBA > SLOT_RECORD_LBA_B);

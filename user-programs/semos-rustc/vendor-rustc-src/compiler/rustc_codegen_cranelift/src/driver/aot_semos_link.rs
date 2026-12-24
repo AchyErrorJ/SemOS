@@ -4,13 +4,14 @@ use alloc::vec::Vec;
 
 use super::aot_semos::known_stub;
 
-const LINK_BASE: u64 = 0x40_0000;
 const SHF_ALLOC: u64 = 0x2;
 const SHT_SYMTAB: u32 = 2;
 const SHT_RELA: u32 = 4;
 const SHT_NOBITS: u32 = 8;
 const SHN_ABS: u16 = 0xfff1;
 const STB_WEAK: u8 = 2;
+const ALLOC_ERROR_HANDLER: &str = "_RNvCs79Q5KpjPgLQ_7___rustc26___rust_alloc_error_handler";
+const DEFAULT_ALLOC_ERROR_HANDLER: &str = "_RNvCs79Q5KpjPgLQ_7___rustc25___rdl_alloc_error_handler";
 
 const R_X86_64_64: u32 = 1;
 const R_X86_64_PC32: u32 = 2;
@@ -44,6 +45,7 @@ fn rd_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 struct InputSection {
+    name: String,
     kind: u32,
     flags: u64,
     file_off: usize,
@@ -76,7 +78,7 @@ struct InputObject {
 }
 
 struct AllocSec {
-    file_off: usize,
+    name: String,
     size: usize,
     is_nobits: bool,
     out_off: usize,
@@ -106,6 +108,7 @@ fn parse_object(name: String, bytes: Vec<u8>) -> Result<InputObject, String> {
     for index in 0..shnum {
         let header = sh(index);
         sections.push(InputSection {
+            name: String::new(),
             kind: rd_u32(&bytes, header + 4),
             flags: rd_u64(&bytes, header + 8),
             file_off: rd_u64(&bytes, header + 24) as usize,
@@ -113,6 +116,26 @@ fn parse_object(name: String, bytes: Vec<u8>) -> Result<InputObject, String> {
             align: rd_u64(&bytes, header + 48).max(1) as usize,
             out_index: None,
         });
+    }
+    let shstrndx = rd_u16(&bytes, 62) as usize;
+    if shstrndx >= sections.len() {
+        return Err(alloc::format!("{}: invalid section-name table", name));
+    }
+    let names_off = sections[shstrndx].file_off;
+    let names_size = sections[shstrndx].size;
+    if names_off + names_size > bytes.len() {
+        return Err(alloc::format!("{}: truncated section-name table", name));
+    }
+    for (index, section) in sections.iter_mut().enumerate() {
+        let name_offset = names_off + rd_u32(&bytes, sh(index)) as usize;
+        if name_offset >= names_off + names_size {
+            return Err(alloc::format!("{}: invalid section name", name));
+        }
+        let mut name_end = name_offset;
+        while name_end < names_off + names_size && bytes[name_end] != 0 {
+            name_end += 1;
+        }
+        section.name = String::from_utf8_lossy(&bytes[name_offset..name_end]).into_owned();
     }
 
     let symtab = (0..shnum)
@@ -258,6 +281,7 @@ fn parse_archive(
     Ok(())
 }
 
+#[cfg(target_os = "none")]
 fn append_sysroot_objects(objects: &mut Vec<InputObject>) -> Result<(), String> {
     use semos_std::arch::{SYS_SYSROOT_INFO, syscall3};
 
@@ -286,6 +310,74 @@ fn append_sysroot_objects(objects: &mut Vec<InputObject>) -> Result<(), String> 
 
 fn is_got(kind: u32) -> bool {
     matches!(kind, R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX)
+}
+
+fn defined_symbol(objects: &[InputObject], name: &str) -> Option<(usize, usize)> {
+    for (object_index, object) in objects.iter().enumerate() {
+        if let Some(symbol_index) = object
+            .symbols
+            .iter()
+            .position(|symbol| symbol.shndx != 0 && symbol.name == name)
+        {
+            return Some((object_index, symbol_index));
+        }
+    }
+    None
+}
+
+fn jump_stub(target: u64) -> Vec<u8> {
+    let mut code = alloc::vec![0x48, 0xb8];
+    code.extend_from_slice(&target.to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xe0]);
+    code
+}
+
+fn interrupt_body_symbol(
+    objects: &[InputObject],
+    wrapper_name: &str,
+) -> Option<(usize, usize, bool)> {
+    for (has_error_code, suffix) in [(false, ""), (true, "_err")] {
+        let body_name = alloc::format!("{}__semos_interrupt_body{}", wrapper_name, suffix);
+        for (object_index, object) in objects.iter().enumerate() {
+            if let Some(symbol_index) = object.symbols.iter().position(|symbol| {
+                symbol.shndx != 0 && symbol.name == body_name
+            }) {
+                return Some((object_index, symbol_index, has_error_code));
+            }
+        }
+    }
+    None
+}
+
+fn interrupt_wrapper(body_address: u64, has_error_code: bool) -> Vec<u8> {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57]);
+    for register in 0x50..=0x57 {
+        code.extend_from_slice(&[0x41, register]);
+    }
+    code.extend_from_slice(&[
+        0x49, 0x89, 0xe6,
+        0x4c, 0x8d, 0xa4, 0x24, 120, 0, 0, 0,
+        0x48, 0x83, 0xe4, 0xf0,
+        0x48, 0x83, 0xec, 48,
+    ]);
+    for index in 0..if has_error_code { 6 } else { 5 } {
+        let offset = index * 8;
+        code.extend_from_slice(&[0x49, 0x8b, 0x44, 0x24, offset]);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, offset]);
+    }
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&body_address.to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xd0, 0x4c, 0x89, 0xf4]);
+    for register in (0x58..=0x5f).rev() {
+        code.extend_from_slice(&[0x41, register]);
+    }
+    code.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0x5a, 0x59, 0x58]);
+    if has_error_code {
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
+    }
+    code.extend_from_slice(&[0x48, 0xcf]);
+    code
 }
 
 fn symbol_address(
@@ -324,14 +416,33 @@ fn symbol_address(
     if symbol.binding == STB_WEAK { Some(0) } else { None }
 }
 
-pub(crate) fn link_object_to_executable(
+pub(crate) fn link_object_to_executable_at(
     root: &[u8],
     extra_archives: Vec<(String, Vec<u8>)>,
+    link_base: u64,
 ) -> Result<Vec<u8>, String> {
-    let mut objects = vec![parse_object(String::from("semos_rustc_output"), root.to_vec())?];
-    for (name, bytes) in extra_archives {
-        parse_archive(&name, &bytes, &mut objects)?;
+    let mut objects = Vec::new();
+    if root.starts_with(b"!<arch>\n") {
+        parse_archive("semos_rustc_output", root, &mut objects)?;
+    } else {
+        objects.push(parse_object(String::from("semos_rustc_output"), root.to_vec())?);
     }
+    let root_object = objects
+        .iter()
+        .position(|object| {
+            object.symbols.iter().any(|symbol| {
+                symbol.name == "_start" && symbol.shndx != 0 && symbol.binding != 0
+            })
+        })
+        .ok_or_else(|| String::from("no defined `_start` symbol in root input"))?;
+    for (name, bytes) in extra_archives {
+        if bytes.starts_with(b"\x7fELF") {
+            objects.push(parse_object(name, bytes)?);
+        } else {
+            parse_archive(&name, &bytes, &mut objects)?;
+        }
+    }
+    #[cfg(target_os = "none")]
     append_sysroot_objects(&mut objects)?;
 
     let mut globals = BTreeMap::<String, (usize, usize)>::new();
@@ -355,7 +466,7 @@ pub(crate) fn link_object_to_executable(
     }
 
     let mut selected = alloc::vec![false; objects.len()];
-    selected[0] = true;
+    selected[root_object] = true;
     loop {
         let mut changed = false;
         for (object_index, object) in objects.iter().enumerate() {
@@ -379,7 +490,7 @@ pub(crate) fn link_object_to_executable(
         }
     }
 
-    let mut needed_stubs = BTreeMap::<String, &'static [u8]>::new();
+    let mut needed_stubs = BTreeMap::<String, Vec<u8>>::new();
     let mut got_slots = BTreeMap::<(usize, usize), usize>::new();
     for (object_index, object) in objects.iter().enumerate() {
         if !selected[object_index] {
@@ -395,7 +506,16 @@ pub(crate) fn link_object_to_executable(
                 continue;
             }
             if let Some(bytes) = known_stub(&symbol.name) {
-                needed_stubs.insert(symbol.name.clone(), bytes);
+                needed_stubs.insert(symbol.name.clone(), bytes.to_vec());
+            } else if symbol.name == ALLOC_ERROR_HANDLER
+                && defined_symbol(&objects, DEFAULT_ALLOC_ERROR_HANDLER).is_some()
+            {
+                needed_stubs.insert(symbol.name.clone(), jump_stub(0));
+            } else if let Some((_, _, has_error_code)) = interrupt_body_symbol(&objects, &symbol.name) {
+                needed_stubs.insert(
+                    symbol.name.clone(),
+                    interrupt_wrapper(0, has_error_code),
+                );
             } else if !symbol.name.is_empty() && !is_got(relocation.kind) && symbol.binding != STB_WEAK {
                 return Err(alloc::format!(
                     "{}: unresolved external symbol `{}`",
@@ -429,11 +549,11 @@ pub(crate) fn link_object_to_executable(
                 cursor = (cursor + section.align - 1) & !(section.align - 1);
                 section.out_index = Some(alloc_secs.len());
                 alloc_secs.push(AllocSec {
-                    file_off: section.file_off,
+                    name: section.name.clone(),
                     size: section.size,
                     is_nobits: section.kind == SHT_NOBITS,
                     out_off: cursor,
-                    vaddr: LINK_BASE + cursor as u64,
+                    vaddr: link_base + cursor as u64,
                 });
                 cursor += section.size;
             }
@@ -452,12 +572,44 @@ pub(crate) fn link_object_to_executable(
     for (name, bytes) in &needed_stubs {
         stub_addresses.insert(
             name.clone(),
-            LINK_BASE + (stub_base + stub_blob.len()) as u64,
+            link_base + (stub_base + stub_blob.len()) as u64,
         );
-        stub_blob.extend_from_slice(bytes);
+        if name == ALLOC_ERROR_HANDLER {
+            let (object_index, symbol_index) =
+                defined_symbol(&objects, DEFAULT_ALLOC_ERROR_HANDLER).unwrap();
+            let target = symbol_address(
+                &objects,
+                &alloc_secs,
+                &globals,
+                &stub_addresses,
+                object_index,
+                symbol_index,
+            )
+            .ok_or_else(|| String::from("default alloc-error handler is not loaded"))?;
+            let wrapper = jump_stub(target);
+            assert_eq!(wrapper.len(), bytes.len());
+            stub_blob.extend_from_slice(&wrapper);
+        } else if let Some((object_index, symbol_index, has_error_code)) =
+            interrupt_body_symbol(&objects, name)
+        {
+            let body_address = symbol_address(
+                &objects,
+                &alloc_secs,
+                &globals,
+                &stub_addresses,
+                object_index,
+                symbol_index,
+            )
+            .ok_or_else(|| alloc::format!("interrupt body `{}` is not loaded", name))?;
+            let wrapper = interrupt_wrapper(body_address, has_error_code);
+            assert_eq!(wrapper.len(), bytes.len());
+            stub_blob.extend_from_slice(&wrapper);
+        } else {
+            stub_blob.extend_from_slice(bytes);
+        }
     }
     let got_base = (stub_base + stub_blob.len() + 7) & !7;
-    let got_vaddr = LINK_BASE + got_base as u64;
+    let got_vaddr = link_base + got_base as u64;
     let file_backed_end = got_base + got_slots.len() * 8;
     let memsz = cursor;
 
@@ -493,9 +645,16 @@ pub(crate) fn link_object_to_executable(
     let (_, entry_symbol) = globals
         .get("_start")
         .copied()
-        .filter(|&(object, _)| object == 0)
+        .filter(|&(object, _)| object == root_object)
         .ok_or_else(|| String::from("no defined `_start` symbol"))?;
-    let entry = symbol_address(&objects, &alloc_secs, &globals, &stub_addresses, 0, entry_symbol)
+    let entry = symbol_address(
+        &objects,
+        &alloc_secs,
+        &globals,
+        &stub_addresses,
+        root_object,
+        entry_symbol,
+    )
         .ok_or_else(|| String::from("`_start` is not in a loaded section"))?;
 
     let mut relocation_count = 0usize;
@@ -554,6 +713,33 @@ pub(crate) fn link_object_to_executable(
         }
     }
 
+    let mut section_table_off = 0usize;
+    let mut section_count = 0u16;
+    let mut section_name_index = 0u16;
+    if let Some(config) = alloc_secs.iter().find(|section| section.name == ".bootloader-config") {
+        section_table_off = (out.len() + 7) & !7;
+        let names: &[u8] = b"\0.bootloader-config\0.shstrtab\0";
+        let names_off = section_table_off + 3 * 64;
+        out.resize(names_off + names.len(), 0);
+        let config_header = section_table_off + 64;
+        out[config_header..config_header + 4].copy_from_slice(&1u32.to_le_bytes());
+        out[config_header + 4..config_header + 8].copy_from_slice(&1u32.to_le_bytes());
+        out[config_header + 8..config_header + 16].copy_from_slice(&2u64.to_le_bytes());
+        out[config_header + 16..config_header + 24].copy_from_slice(&config.vaddr.to_le_bytes());
+        out[config_header + 24..config_header + 32].copy_from_slice(&(config.out_off as u64).to_le_bytes());
+        out[config_header + 32..config_header + 40].copy_from_slice(&(config.size as u64).to_le_bytes());
+        out[config_header + 48..config_header + 56].copy_from_slice(&1u64.to_le_bytes());
+        let names_header = section_table_off + 128;
+        out[names_header..names_header + 4].copy_from_slice(&20u32.to_le_bytes());
+        out[names_header + 4..names_header + 8].copy_from_slice(&3u32.to_le_bytes());
+        out[names_header + 24..names_header + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        out[names_header + 32..names_header + 40].copy_from_slice(&(names.len() as u64).to_le_bytes());
+        out[names_header + 48..names_header + 56].copy_from_slice(&1u64.to_le_bytes());
+        out[names_off..names_off + names.len()].copy_from_slice(names);
+        section_count = 3;
+        section_name_index = 2;
+    }
+
     out[0..4].copy_from_slice(b"\x7fELF");
     out[4] = 2;
     out[5] = 1;
@@ -563,16 +749,19 @@ pub(crate) fn link_object_to_executable(
     out[20..24].copy_from_slice(&1u32.to_le_bytes());
     out[24..32].copy_from_slice(&entry.to_le_bytes());
     out[32..40].copy_from_slice(&64u64.to_le_bytes());
-    out[40..48].copy_from_slice(&0u64.to_le_bytes());
+    out[40..48].copy_from_slice(&(section_table_off as u64).to_le_bytes());
     out[52..54].copy_from_slice(&64u16.to_le_bytes());
     out[54..56].copy_from_slice(&56u16.to_le_bytes());
     out[56..58].copy_from_slice(&1u16.to_le_bytes());
+    out[58..60].copy_from_slice(&64u16.to_le_bytes());
+    out[60..62].copy_from_slice(&section_count.to_le_bytes());
+    out[62..64].copy_from_slice(&section_name_index.to_le_bytes());
     let ph = 64;
     out[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
     out[ph + 4..ph + 8].copy_from_slice(&7u32.to_le_bytes());
     out[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes());
-    out[ph + 16..ph + 24].copy_from_slice(&LINK_BASE.to_le_bytes());
-    out[ph + 24..ph + 32].copy_from_slice(&LINK_BASE.to_le_bytes());
+    out[ph + 16..ph + 24].copy_from_slice(&link_base.to_le_bytes());
+    out[ph + 24..ph + 32].copy_from_slice(&link_base.to_le_bytes());
     out[ph + 32..ph + 40].copy_from_slice(&(file_backed_end as u64).to_le_bytes());
     out[ph + 40..ph + 48].copy_from_slice(&(memsz as u64).to_le_bytes());
     out[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
@@ -583,4 +772,12 @@ pub(crate) fn link_object_to_executable(
         entry, out.len(), memsz
     );
     Ok(out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn link_object_to_executable(
+    root: &[u8],
+    extra_archives: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<u8>, String> {
+    link_object_to_executable_at(root, extra_archives, 0x40_0000)
 }

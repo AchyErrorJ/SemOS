@@ -248,7 +248,7 @@ unsafe fn write_status(s: u8) { outb(IO_BASE + reg::DEVICE_STATUS, s) }
 /// to the DRIVER stage of the status handshake. `init_queue()` is the
 /// next step; not done here yet.
 pub fn init() -> bool {
-    let loc = match pci::find_first(VIRTIO_VENDOR_ID, VIRTIO_BLOCK_DEVICE_ID) {
+    let loc = match pci::find_first_any_bus(VIRTIO_VENDOR_ID, VIRTIO_BLOCK_DEVICE_ID) {
         Some(l) => l,
         None => {
             crate::println!("[virtio-blk] no device on PCI bus 0");
