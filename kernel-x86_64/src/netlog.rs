@@ -294,8 +294,8 @@ pub fn run(target_ptr: u64, target_len: u64) -> u64 {
     }
 }
 
-/// Snapshot then send the ring in MTU-sized datagrams. Only successfully sent
-/// snapshots are drained; a down network therefore cannot erase the evidence.
+/// Send one MTU-sized snapshot chunk per call. Only sent bytes are drained;
+/// a down network or slow receiver cannot erase the remaining evidence.
 fn send_log(octets: [u8; 4], port: u16) -> u64 {
     if SEND_ACTIVE.swap(true, Ordering::AcqRel) {
         return 0;
@@ -316,15 +316,16 @@ fn send_log(octets: [u8; 4], port: u16) -> u64 {
     let sent = if count == 0 {
         0
     } else {
+        let chunk = count.min(1400);
         let dest = kernel_core::net::Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
-        kernel_core::net::netlog::send_udp(dest, port, &logbuf[..count])
+        kernel_core::net::netlog::send_udp(dest, port, &logbuf[..chunk])
     };
 
     if sent != 0 {
-        // Preserve bytes appended while the socket send was in progress.
+        // Keep the unsent remainder plus bytes appended while sending.
         let added = TOTAL.load(Ordering::Acquire).saturating_sub(snapshot_total);
         unsafe {
-            *core::ptr::addr_of_mut!(LEN) = (added as usize).min(CAP);
+            *core::ptr::addr_of_mut!(LEN) = (count - sent + added as usize).min(CAP);
         }
     }
     SEND_ACTIVE.store(false, Ordering::Release);

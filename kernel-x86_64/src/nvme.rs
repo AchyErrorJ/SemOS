@@ -291,12 +291,22 @@ pub fn init_at(location: pci::Location) -> bool {
 }
 
 unsafe fn reset_queue_state() {
+    for page in [
+        &raw mut ADMIN_SQ,
+        &raw mut ADMIN_CQ,
+        &raw mut IO_SQ,
+        &raw mut IO_CQ,
+    ] {
+        core::ptr::write_bytes(page.cast::<u8>(), 0, 4096);
+    }
     ASQ_TAIL = 0;
     ACQ_HEAD = 0;
     ADMIN_PHASE = 1;
     IOSQ_TAIL = 0;
     IOCQ_HEAD = 0;
     IO_PHASE = 1;
+    CID = 0;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Disable the active controller. I/O queues are controller-relative and are

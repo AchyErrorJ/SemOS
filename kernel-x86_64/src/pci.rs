@@ -307,9 +307,8 @@ pub fn print_bus_0() {
     crate::println!("    {} PCI devices on bus 0", count);
 }
 
-/// Print a compact summary of every device on every PCI bus. This shows the
-/// effective topology on real hardware while recursive bridge discovery is
-/// still absent.
+/// Print storage controllers and PCI bridge topology from every bus without
+/// flooding the finite boot log with ordinary endpoint inventory.
 pub fn print_all_buses() {
     let mut count = 0;
     for bus in 0..=u8::MAX {
@@ -318,7 +317,7 @@ pub fn print_all_buses() {
             if loc0.vendor_id() == 0xFFFF {
                 continue;
             }
-            print_location(loc0);
+            print_topology_location(loc0);
             count += 1;
             let header_type = (read_u32(bus, slot, 0, 0x0C) >> 16) as u8;
             if header_type & 0x80 == 0 {
@@ -329,12 +328,33 @@ pub fn print_all_buses() {
                 if loc.vendor_id() == 0xFFFF {
                     continue;
                 }
-                print_location(loc);
+                print_topology_location(loc);
                 count += 1;
             }
         }
     }
-    crate::println!("    {} PCI devices on all buses", count);
+    crate::println!("    {} PCI devices; storage controllers and bridges listed above", count);
+}
+
+fn print_topology_location(loc: Location) {
+    let (class, subclass, _) = class_triple(loc);
+    if class != 0x01 && (class, subclass) != (0x06, 0x04) {
+        return;
+    }
+    print_location(loc);
+    if (class, subclass) == (0x06, 0x04) {
+        let buses = read_u32(loc.bus, loc.slot, loc.func, 0x18);
+        println_bridge_buses(buses);
+    }
+}
+
+fn println_bridge_buses(buses: u32) {
+    crate::println!(
+        "      bridge primary={} secondary={} subordinate={}",
+        buses & 0xFF,
+        (buses >> 8) & 0xFF,
+        (buses >> 16) & 0xFF
+    );
 }
 
 fn print_location(loc: Location) {
