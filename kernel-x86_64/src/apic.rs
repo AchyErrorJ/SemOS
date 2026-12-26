@@ -75,15 +75,15 @@ fn cpuid_has_apic() -> bool {
 }
 
 fn tsc_frequency_hz() -> Option<u64> {
-    let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+    let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
     if max_leaf >= 0x15 {
-        let res = core::arch::x86_64::__cpuid(0x15);
+        let res = unsafe { core::arch::x86_64::__cpuid(0x15) };
         if res.eax != 0 && res.ebx != 0 && res.ecx != 0 {
             return Some((res.ecx as u64 * res.ebx as u64) / res.eax as u64);
         }
     }
     if max_leaf >= 0x16 {
-        let base_mhz = core::arch::x86_64::__cpuid(0x16).eax;
+        let base_mhz = unsafe { core::arch::x86_64::__cpuid(0x16) }.eax;
         if base_mhz != 0 {
             return Some(base_mhz as u64 * 1_000_000);
         }

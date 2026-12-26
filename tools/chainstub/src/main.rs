@@ -145,7 +145,7 @@ fn choose_kernel(
                 BootSource::Slot(slot) => {
                     sprintln!("[chainstub] loading slot {}", slot);
                     let image_desc = record.slot_image(slot)?;
-                    match media.load_region(st, slot, image_desc) {
+                    match media.load_region(st, slot, image_desc, &mut *scratch) {
                         Some(bytes) => Some(bytes),
                         None => {
                             sprintln!("[chainstub] slot read failed; ESP fallback");

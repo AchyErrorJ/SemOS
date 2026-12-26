@@ -61,7 +61,7 @@ rustc_driver      = { path = "vendor-rustc-src/compiler/rustc_driver" }
 # fire when run_compiler tries to dlopen a backend dylib (a host-only
 # rustc bootstrap concern that doesn't apply to a statically-linked
 # semos-rustc binary).
-rustc_codegen_cranelift = { path = "vendor-rustc-src/compiler/rustc_codegen_cranelift" }
+rustc_codegen_cranelift = { path = "vendor-rustc-src/compiler/rustc_codegen_cranelift", features = ["inline_asm_sym"] }
 rustc_codegen_ssa = { path = "vendor-rustc-src/compiler/rustc_codegen_ssa" }
 rustc_session = { path = "vendor-rustc-src/compiler/rustc_session" }
 rustc_target = { path = "vendor-rustc-src/compiler/rustc_target" }

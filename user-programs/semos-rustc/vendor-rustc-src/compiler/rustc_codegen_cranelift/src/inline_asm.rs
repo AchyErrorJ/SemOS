@@ -249,6 +249,9 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
             &sess.target,
         );
         let mut allocated = FxHashMap::<_, (bool, bool)>::default();
+        if self.arch == InlineAsmArch::X86_64 {
+            allocated.insert(InlineAsmReg::X86(X86InlineAsmReg::bx), (true, true));
+        }
         let mut regs = vec![None; self.operands.len()];
 
         // Add explicit registers to the allocated set.

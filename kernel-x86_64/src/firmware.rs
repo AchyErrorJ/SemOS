@@ -24,7 +24,7 @@ unsafe fn rd32(phys: u64) -> u32 {
     core::ptr::read_volatile(phys_to_virt(phys) as *const u32)
 }
 unsafe fn rd64(phys: u64) -> u64 {
-    core::ptr::read_volatile(phys_to_virt(phys) as *const u64)
+    u64::from(rd32(phys)) | (u64::from(rd32(phys + 4)) << 32)
 }
 
 // ============================================================================

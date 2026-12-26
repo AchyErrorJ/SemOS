@@ -757,7 +757,8 @@ pub fn get_mut(pid: ProcessId) -> Option<&'static mut Process> {
 /// Spawn a new kernel-mode process
 /// Note: name must be static for scheduler compatibility
 pub fn spawn(name: &'static str, _entry: fn()) -> Option<ProcessId> {
-    let parent_pid = current_pid();
+    let parent_pid =
+        pid_for_slot(crate::scheduler::current_task_index()).unwrap_or_else(current_pid);
 
     unsafe {
         // Allocate PID
@@ -802,7 +803,8 @@ pub fn spawn(name: &'static str, _entry: fn()) -> Option<ProcessId> {
 /// Spawn a user-mode process
 /// Note: name must be static for scheduler compatibility
 pub fn spawn_user(name: &'static str, _entry: fn()) -> Option<ProcessId> {
-    let parent_pid = current_pid();
+    let parent_pid =
+        pid_for_slot(crate::scheduler::current_task_index()).unwrap_or_else(current_pid);
 
     unsafe {
         // Allocate PID
@@ -877,8 +879,19 @@ pub fn spawn_from_elf_with_args(
 
     // (silenced — was "[process] Loading ELF: entry=... segments=..." debug log)
 
-    // 2. Create a new address space restricted to max_tier
-    let cr3 = platform.create_address_space(max_tier)?;
+    // 2. Create a new address space restricted to max_tier. If the first
+    // attempt cannot get page-table frames (typically because a previous
+    // compiler-sized child exited but its address space has not been reaped
+    // yet), reclaim dead spaces once and retry. A second failure is terminal.
+    let cr3 = match platform.create_address_space(max_tier) {
+        Some(cr3) => cr3,
+        None => {
+            let reclaimed = platform.reclaim_address_spaces();
+            crate::platform::log("[process] ELF spawn: address-space retry after reclaim\n");
+            let _ = reclaimed;
+            platform.create_address_space(max_tier)?
+        }
+    };
 
     // 3. Map each PT_LOAD segment into the address space
     let header = unsafe { &*(elf_data.as_ptr() as *const elf::Elf64Header) };
@@ -987,10 +1000,20 @@ pub fn spawn_from_elf_with_args(
         crate::scheduler::set_user_id(task_slot, child_uid);
     }
 
-    // 6. Create process in the process table
-    let parent_pid = current_pid();
+    // 6. Create process in the process table. The real parent is the
+    // process owning the running scheduler slot; current_pid() is not
+    // refreshed on context switch.
+    let parent_pid =
+        pid_for_slot(crate::scheduler::current_task_index()).unwrap_or_else(current_pid);
     unsafe {
-        let pid = PROCESS_TABLE.alloc_pid()?;
+        let pid = match PROCESS_TABLE.alloc_pid() {
+            Some(pid) => pid,
+            None => {
+                crate::platform::log("[process] Failed to allocate process ID\n");
+                platform.destroy_address_space(cr3);
+                return None;
+            }
+        };
         let mut proc = Process::new(pid, Some(parent_pid), name);
         proc.capabilities = CapabilitySet::minimal();
         // Inherit env + CWD from parent (Phase 14 prereq #3). Default

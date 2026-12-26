@@ -1,0 +1,9 @@
+[package]
+name = "semosbian"
+version = "0.1.0"
+edition = "2021"
+description = "Debian-hosted SemOS runtime using the real SemFS journal"
+
+[dependencies]
+kernel-core = { path = "../../kernel-core" }
+semos-linux-platform = { path = "../linux-platform" }

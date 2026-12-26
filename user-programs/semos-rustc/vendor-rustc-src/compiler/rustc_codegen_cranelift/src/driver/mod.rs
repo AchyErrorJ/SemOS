@@ -13,6 +13,7 @@ use crate::prelude::*;
 // Stage G iter 8: aot driver does heavy disk I/O + threading via std::{fs,
 // io, path, thread, panic, env} + invokes global_asm/back::link. Phase 5
 // rewrites this for SemOS; meanwhile cfg-gate the host-only flavor.
+pub(crate) mod aot_semos_stubs;
 #[cfg(not(target_os = "none"))]
 pub(crate) mod aot;
 // Phase 5b iter 3: SemOS-native AOT driver replacement. iter 3 stub

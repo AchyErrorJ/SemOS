@@ -73,11 +73,12 @@ pub const MAX_PATH_LEN: usize = 256;
 /// needs a bound).
 pub const MAX_PATH_DEPTH: usize = 32;
 
-/// Maximum entries a single directory holds. Git's loose-object directory
-/// needs all 256 two-hex-digit fanout entries. A zero count byte represents
-/// 256 when entry bytes follow; an empty directory remains the single byte 0,
-/// so existing snapshots and journal records keep their original meaning.
-pub const MAX_DIR_ENTRIES: usize = 256;
+/// Maximum entries a single directory holds. Native kernel builds exceed the
+/// historical 256-entry Git fanout requirement and can need over 150 linked
+/// dependency artifacts. The on-disk count byte saturates at 255; a zero
+/// count means "derive the count from the entry bytes", so existing
+/// 256-entry snapshots keep their original meaning.
+pub const MAX_DIR_ENTRIES: usize = 512;
 
 /// Maximum serialized directory size: one count byte plus 256 entries of
 /// `[len:1][name:≤63][suid:16]`.
@@ -190,27 +191,41 @@ pub fn split_parent(path: &str) -> Result<(&str, &str), FsError> {
 //
 // A directory's content bytes look like:
 //
-//   [count: u8]  (number of entries, 0..=MAX_DIR_ENTRIES)
+//   [count: u8]  (number of entries; 0 means "derive from entry bytes")
 //   then `count` repetitions of:
 //     [name_len: u8]  (1..=MAX_COMPONENT_LEN)
 //     [name: name_len bytes, UTF-8]
 //     [suid: 16 bytes, high then low, big-endian]
 //
-// A zero count with entry bytes following means 256 entries. The kernel never
-// trusts the content; every parse validates its bounds.
+// A zero count with entry bytes following means the true count is derived
+// from the entry bytes. The kernel never trusts the content; every parse
+// validates its bounds.
 
 /// Total bytes a directory entry occupies on disk: 1 (name_len) +
 /// name_len + 16 (SUID).
 fn entry_byte_len(name_len: usize) -> usize { 1 + name_len + 16 }
 
 fn dir_entry_count(content: &[u8]) -> usize {
-    if content.len() == 1 && content[0] == 0 {
-        0
-    } else if content[0] == 0 {
-        256
-    } else {
-        content[0] as usize
+    if content.is_empty() {
+        return 0;
     }
+    if content[0] != 0 {
+        return content[0] as usize;
+    }
+    if content.len() == 1 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut cursor = 1usize;
+    while cursor < content.len() {
+        let name_len = content[cursor] as usize;
+        if name_len == 0 || name_len > MAX_COMPONENT_LEN || name_len + 17 > content.len() - cursor {
+            return 256;
+        }
+        count += 1;
+        cursor += name_len + 17;
+    }
+    count
 }
 
 /// Helper struct for walking a directory's packed bytes.
@@ -305,7 +320,7 @@ fn insert_dir_entry(
     if new_total > out.len() { return Err(FsError::DirectoryFull); }
 
     // Emit: [new_count][existing_entries][new_entry].
-    out[0] = (existing_count + 1) as u8;
+    out[0] = if existing_count + 1 >= 256 { 0 } else { existing_count + 1 } as u8;
     if existing_payload_len > 0 {
         out[1..1 + existing_payload_len].copy_from_slice(&existing[1..]);
     }
@@ -364,7 +379,7 @@ fn remove_dir_entry(
     // Build the output: new count + everything except the target slice.
     let new_total = existing.len() - target_len;
     if new_total > out.len() { return Err(FsError::Corrupt); } // shouldn't happen
-    out[0] = (existing_count - 1) as u8;
+    out[0] = if existing_count - 1 >= 256 { 0 } else { existing_count - 1 } as u8;
     if target_start > 1 {
         out[1..target_start].copy_from_slice(&existing[1..target_start]);
     }
@@ -1047,9 +1062,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn directory_supports_all_git_fanout_entries() {
+    fn directory_supports_more_than_256_entries() {
         let mut existing = alloc::vec::Vec::new();
-        for index in 0..MAX_DIR_ENTRIES {
+        for index in 0..256 {
             let name = alloc::format!("{:02x}", index);
             let mut out = alloc::vec![0u8; DIR_CONTENT_MAX];
             let len = insert_dir_entry(
@@ -1063,14 +1078,28 @@ mod tests {
             existing = out;
         }
 
-        assert_eq!(existing[0], 0);
-        assert_eq!(dir_entry_count(&existing), 256);
-        assert_eq!(DirEntries::parse(&existing).unwrap().count(), 256);
+        for index in 256..MAX_DIR_ENTRIES {
+            let name = alloc::format!("entry-{index}");
+            let mut out = alloc::vec![0u8; DIR_CONTENT_MAX];
+            let len = insert_dir_entry(
+                &existing,
+                &name,
+                SUID::new(index as u64, index as u64),
+                &mut out,
+            )
+            .unwrap();
+            out.truncate(len);
+            existing = out;
+        }
+
+        assert_eq!(dir_entry_count(&existing), MAX_DIR_ENTRIES);
+        assert_eq!(DirEntries::parse(&existing).unwrap().count(), MAX_DIR_ENTRIES);
+        assert_eq!(DirEntries::parse(&existing).unwrap().filter(Result::is_ok).count(), MAX_DIR_ENTRIES);
 
         let mut out = alloc::vec![0u8; DIR_CONTENT_MAX];
         let (len, _) = remove_dir_entry(&existing, "ff", &mut out).unwrap();
         out.truncate(len);
-        assert_eq!(dir_entry_count(&out), 255);
-        assert_eq!(DirEntries::parse(&out).unwrap().count(), 255);
+        assert_eq!(dir_entry_count(&out), 511);
+        assert_eq!(DirEntries::parse(&out).unwrap().count(), 511);
     }
 }

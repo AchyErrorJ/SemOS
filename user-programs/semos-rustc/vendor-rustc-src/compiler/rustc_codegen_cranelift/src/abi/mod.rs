@@ -12,7 +12,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_module::ModuleError;
-use rustc_abi::{CanonAbi, ExternAbi, X86Call};
+use rustc_abi::{CanonAbi, ExternAbi, InterruptKind, X86Call};
 use rustc_codegen_ssa::base::is_call_from_compiler_builtins_to_upstream_monomorphization;
 use rustc_codegen_ssa::errors::CompilerBuiltinsCannotCall;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
@@ -68,6 +68,7 @@ pub(crate) fn conv_to_call_conv(
             _ => default_call_conv,
         },
 
+        CanonAbi::Interrupt(InterruptKind::X86) => default_call_conv,
         CanonAbi::Interrupt(_) | CanonAbi::Arm(_) => {
             sess.dcx().fatal("call conv {c:?} is not yet implemented")
         }

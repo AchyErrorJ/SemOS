@@ -1,0 +1,8 @@
+[package]
+name = "semos-linux-platform"
+version = "0.1.0"
+edition = "2021"
+description = "Linux host adapters for the SemOS kernel core"
+
+[dependencies]
+kernel-core = { path = "../../kernel-core" }

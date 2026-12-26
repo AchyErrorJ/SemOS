@@ -28,13 +28,11 @@ pub const FRAME_SIZE: usize = 4096;
 /// more than `MAX_FRAMES` frames regardless of RAM (the tail is unused). This
 /// is what limited any single app to ~64 MiB even on a big machine.
 ///
-/// Raised to 131072 → **512 MiB per tier pool** so memory-heavy (2D) design
-/// work has real headroom on the target hardware (in QEMU the pool is still
-/// RAM-bound, so this only lifts the ceiling). Cost: 131072/64 × 8 B = 16 KiB
-/// bitmap per pool × 4 pools = 64 KiB BSS. Bump further (with the next-fit
-/// allocator below it stays fast) if apps need GB-scale working sets; past a
-/// few GB/pool a buddy/free-list allocator would beat the bitmap.
-const MAX_FRAMES: usize = 131072;
+/// Raised to 1572864 → **6 GiB per tier pool**, matching the QEMU test
+/// suite's 12 GiB RAM split. Cost: 1572864/64 × 8 B = 192 KiB bitmap per pool;
+/// 4 pools = 256 KiB BSS. The next-fit allocator below remains fast; past a
+/// few GB per pool a buddy/free-list allocator would beat the bitmap.
+const MAX_FRAMES: usize = 1572864;
 
 /// A memory pool for a specific security tier
 pub struct MemoryPool {
@@ -175,6 +173,13 @@ static POOLS: Mutex<[MemoryPool; 4]> = Mutex::new([
 
 /// Usable memory info from boot
 static USABLE_MEMORY: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static PAGE_TABLE_POOL_RANGE: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+
+pub const PT_POOL_SIZE: usize = 131072 * FRAME_SIZE;
+
+pub fn page_table_pool_range() -> Option<(u64, usize)> {
+    *PAGE_TABLE_POOL_RANGE.lock()
+}
 
 /// Initialize memory pools from boot info
 pub fn init(boot_info: &BootInfo) {
@@ -196,19 +201,27 @@ pub fn init(boot_info: &BootInfo) {
 
     let (base, total_size) = best_region.expect("No usable memory found!");
 
-    // Store usable memory info
     *USABLE_MEMORY.lock() = Some((base, total_size));
 
+    if total_size < PT_POOL_SIZE as u64 {
+        panic!("Insufficient usable memory for page table pool");
+    }
+    let available_end = base + total_size - (PT_POOL_SIZE as u64 + (base % FRAME_SIZE as u64));
+    *PAGE_TABLE_POOL_RANGE.lock() = Some((available_end, PT_POOL_SIZE));
+
     // Divide memory among pools
-    // Public: 25%, Internal: 25%, Sensitive: 25%, Secret: 25%
-    let pool_size = (total_size as usize / 4) & !(FRAME_SIZE - 1); // Align to frame
+    // Public: 90%, Internal: 3.33%, Sensitive: 3.33%, Secret: 3.33%
+    let available_size = available_end - base;
+    let public_pool_size = (((available_size * 9) / 10) as usize) & !(FRAME_SIZE - 1);
+    let tier_pool_size = (((available_size - public_pool_size as u64) / 3) as usize)
+        & !(FRAME_SIZE - 1);
 
     let mut pools = POOLS.lock();
 
-    pools[0].init(base, pool_size);
-    pools[1].init(base + pool_size as u64, pool_size);
-    pools[2].init(base + (pool_size * 2) as u64, pool_size);
-    pools[3].init(base + (pool_size * 3) as u64, pool_size);
+    pools[0].init(base, public_pool_size);
+    pools[1].init(base + public_pool_size as u64, tier_pool_size);
+    pools[2].init(base + (public_pool_size + tier_pool_size) as u64, tier_pool_size);
+    pools[3].init(base + (public_pool_size + tier_pool_size * 2) as u64, tier_pool_size);
 
     println!("    Public pool:    0x{:016X} ({} KB)",
         pools[0].base(), pools[0].size() / 1024);
@@ -218,6 +231,8 @@ pub fn init(boot_info: &BootInfo) {
         pools[2].base(), pools[2].size() / 1024);
     println!("    Secret pool:    0x{:016X} ({} KB)",
         pools[3].base(), pools[3].size() / 1024);
+    println!("    Page table pool: 0x{:016X} ({} KB)",
+        available_end, PT_POOL_SIZE / 1024);
 }
 
 /// Allocate a frame from a specific security tier

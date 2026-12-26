@@ -1062,7 +1062,8 @@ fn handle_free(ptr: u64, _size: u64) -> u64 {
 /// SYS_GET_CWD(buf_ptr, buf_len) → bytes_written, or u64::MAX on error
 /// (no current process, or buffer too small for the CWD).
 fn handle_get_cwd(buf_ptr: u64, buf_len: u64) -> u64 {
-    let pid = crate::process::current_pid();
+    let pid = crate::process::pid_for_slot(crate::scheduler::current_task_index())
+        .unwrap_or_else(crate::process::current_pid);
     let len_out = buf_len as usize;
     // Only `cwd_len` bytes (≤128) are ever written, bounded by the
     // `cwd_len > len_out` check below — so any non-empty caller buffer is
@@ -1075,6 +1076,8 @@ fn handle_get_cwd(buf_ptr: u64, buf_len: u64) -> u64 {
     let cwd_bytes: [u8; 128];
     let cwd_len: usize;
     unsafe {
+        let pid = crate::process::pid_for_slot(crate::scheduler::current_task_index())
+            .unwrap_or_else(crate::process::current_pid);
         let proc = match crate::process::get(pid) {
             Some(p) => p,
             None => return u64::MAX,
@@ -1097,7 +1100,8 @@ fn handle_set_cwd(path_ptr: u64, path_len: u64) -> u64 {
         Some(s) => s,
         None => return u64::MAX,
     };
-    let pid = crate::process::current_pid();
+    let pid = crate::process::pid_for_slot(crate::scheduler::current_task_index())
+        .unwrap_or_else(crate::process::current_pid);
     unsafe {
         let proc = match crate::process::get_mut(pid) {
             Some(p) => p,
@@ -1119,7 +1123,8 @@ fn handle_get_env(key_ptr: u64, key_len: u64, val_buf_ptr: u64, val_buf_len: u64
         Some(s) => s,
         None => return u64::MAX,
     };
-    let pid = crate::process::current_pid();
+    let pid = crate::process::pid_for_slot(crate::scheduler::current_task_index())
+        .unwrap_or_else(crate::process::current_pid);
     unsafe {
         let proc = match crate::process::get(pid) {
             Some(p) => p,
@@ -1156,13 +1161,26 @@ fn handle_set_env(key_ptr: u64, key_len: u64, val_ptr: u64, val_len: u64) -> u64
             None => return u64::MAX,
         }
     };
-    let pid = crate::process::current_pid();
+    let pid = crate::process::pid_for_slot(crate::scheduler::current_task_index())
+        .unwrap_or_else(crate::process::current_pid);
     unsafe {
         let proc = match crate::process::get_mut(pid) {
             Some(p) => p,
             None => return u64::MAX,
         };
-        if proc.env_set(key, val) { 0 } else { u64::MAX }
+        if proc.env_set(key, val) {
+            crate::platform::log("[set_env] slot-keyed PID=");
+            crate::platform::log_num(pid.0 as u64);
+            crate::platform::log(" set ");
+            crate::platform::log(key);
+            crate::platform::log("\n");
+            0
+        } else {
+            crate::platform::log("[set_env] env block full for key ");
+            crate::platform::log(key);
+            crate::platform::log("\n");
+            u64::MAX
+        }
     }
 }
 

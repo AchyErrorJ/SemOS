@@ -16,6 +16,8 @@ use crate::arch::{
 ///
 /// Reads the SysV layout (`[argc][argv ptrs][NULL]...`) at the captured
 /// initial stack pointer. Returns empty if `_start` never recorded it.
+const MAX_ARG_BYTES: usize = 16 * 1024;
+
 pub fn args() -> Vec<String> {
     let sp = crate::rt::initial_sp();
     if sp == 0 {
@@ -52,7 +54,7 @@ unsafe fn cstr_to_string(ptr: *const u8) -> String {
     let mut len = 0usize;
     while *ptr.add(len) != 0 {
         len += 1;
-        if len > 8192 {
+        if len >= 8192 {
             break; // sanity bound
         }
     }

@@ -56,6 +56,8 @@ const OP_IDENTIFY: u32 = 0x06;
 const OP_NVM_WRITE: u32 = 0x01;
 const OP_NVM_READ: u32 = 0x02;
 
+const MAX_ACTIVE_NAMESPACES: usize = 256;
+
 const QDEPTH: usize = 8; // entries per queue (admin + I/O)
 const SQE_BYTES: usize = 64;
 const CQE_BYTES: usize = 16;
@@ -77,6 +79,7 @@ static mut MMIO: u64 = 0; // virtual base of the BAR (via phys_to_virt)
 static mut DSTRD: u32 = 0;
 static mut LBA_SIZE: usize = 512;
 static mut NS_BLOCKS: u64 = 0;
+static mut NS_ID: u32 = 0;
 
 // per-queue ring cursors + expected completion phase
 static mut ASQ_TAIL: u16 = 0;
@@ -191,27 +194,26 @@ unsafe fn submit(admin: bool, mut cdw: [u32; 16]) -> u16 {
         }
         spins += 1;
         if spins > 200_000_000 {
-            println!("[nvme] completion timeout (admin={})", admin);
+            println!(
+                "[nvme] completion timeout admin={} nsid={} cid={} phase={} chead={} tail={}",
+                admin, unsafe { NS_ID }, unsafe { CID }, *phase, *head, *tail
+            );
             return 0xFFFF;
         }
         core::hint::spin_loop();
     }
 }
 
-/// Probe + bring up the controller. Returns true if `nvme0` (namespace 1) is
-/// ready for I/O.
-pub fn init() -> bool {
-    let loc = match pci::find_by_class(0x01, 0x08, 0x02) {
-        Some(l) => l,
-        None => {
-            println!("[nvme] no NVMe controller on PCI bus 0");
-            return false;
-        }
-    };
-    loc.enable_io_and_bus_master();
+/// Initialize and identify the NVMe controller at `location`.
+/// Returns false without releasing resources if bring-up fails. The caller may
+/// retry with another controller only after `deinit_controller` succeeds.
+pub fn init_at(location: pci::Location) -> bool {
+    unsafe { NS_ID = 0; }
 
-    let phys_base = match pci::mmio_bar64(loc) {
-        Some(b) => b,
+    location.enable_io_and_bus_master();
+
+    let phys_base = match pci::mmio_bar64(location) {
+        Some(base) => base,
         None => {
             println!("[nvme] BAR0 is I/O space; NVMe must be MMIO — abort");
             return false;
@@ -220,19 +222,18 @@ pub fn init() -> bool {
     unsafe { MMIO = paging::phys_to_virt(phys_base); }
 
     let cap = unsafe { rd64(reg::CAP) };
-    let mqes = (cap & 0xFFFF) as u32 + 1; // max queue entries
+    let mqes = (cap & 0xFFFF) as u32 + 1;
     unsafe { DSTRD = ((cap >> 32) & 0xF) as u32; }
     println!(
-        "[nvme] PCI 00:{:02X}.0  MMIO=0x{:016X}  MQES={}  DSTRD={}",
-        loc.slot, phys_base, mqes, unsafe { DSTRD }
+        "[nvme] PCI {:02X}:{:02X}.{}  MMIO=0x{:016X}  MQES={}  DSTRD={}",
+        location.bus, location.slot, location.func, phys_base, mqes, unsafe { DSTRD }
     );
-    if (QDEPTH as u32) > mqes {
+    if QDEPTH as u32 > mqes {
         println!("[nvme] device max queue {} < our depth {} — abort", mqes, QDEPTH);
         return false;
     }
 
     unsafe {
-        // 1. Disable the controller and wait for CSTS.RDY = 0.
         let cc = rd32(reg::CC);
         wr32(reg::CC, cc & !CC_EN);
         let mut spins = 0u64;
@@ -245,7 +246,6 @@ pub fn init() -> bool {
             core::hint::spin_loop();
         }
 
-        // 2. Program admin queue attributes + base addresses.
         let asq_phys = phys_of(&raw const ADMIN_SQ);
         let acq_phys = phys_of(&raw const ADMIN_CQ);
         if asq_phys == 0 || acq_phys == 0 {
@@ -256,34 +256,33 @@ pub fn init() -> bool {
         wr32(reg::AQA, aqa);
         wr64(reg::ASQ, asq_phys);
         wr64(reg::ACQ, acq_phys);
-
-        // 3. Enable: NVM command set, 4KiB pages, 64B SQ / 16B CQ entries.
+        reset_queue_state();
         wr32(reg::CC, CC_IOCQES | CC_IOSQES | CC_EN);
 
-        // 4. Wait for CSTS.RDY = 1.
         spins = 0;
         while rd32(reg::CSTS) & CSTS_RDY == 0 {
             spins += 1;
             if spins > 200_000_000 {
-                println!("[nvme] controller never became ready (CSTS=0x{:08X})", rd32(reg::CSTS));
+                println!(
+                    "[nvme] controller never became ready (CSTS=0x{:08X})",
+                    rd32(reg::CSTS)
+                );
                 return false;
             }
             core::hint::spin_loop();
         }
     }
 
-    // 5. Identify namespace 1 → block size + block count.
-    if !identify_namespace() {
+    if !select_namespace() {
         return false;
     }
-
-    // 6. Create the I/O completion + submission queue pair (qid 1).
     if !create_io_queues() {
         return false;
     }
 
     println!(
-        "[nvme] nvme0 ready: namespace 1 = {} blocks of {} B ({} MiB)",
+        "[nvme] nvme0 ready: nsid {} = {} blocks of {} B ({} MiB)",
+        unsafe { NS_ID },
         unsafe { NS_BLOCKS },
         unsafe { LBA_SIZE },
         unsafe { NS_BLOCKS * LBA_SIZE as u64 } / (1024 * 1024),
@@ -291,21 +290,196 @@ pub fn init() -> bool {
     true
 }
 
-/// Identify namespace 1 and pull NSZE (block count) + the active LBA format's
+unsafe fn reset_queue_state() {
+    for page in [
+        &raw mut ADMIN_SQ,
+        &raw mut ADMIN_CQ,
+        &raw mut IO_SQ,
+        &raw mut IO_CQ,
+    ] {
+        core::ptr::write_bytes(page.cast::<u8>(), 0, 4096);
+    }
+    ASQ_TAIL = 0;
+    ACQ_HEAD = 0;
+    ADMIN_PHASE = 1;
+    IOSQ_TAIL = 0;
+    IOCQ_HEAD = 0;
+    IO_PHASE = 1;
+    CID = 0;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Disable the active controller. I/O queues are controller-relative and are
+/// discarded by the next controller reset.
+fn deinit_controller() {
+    unsafe {
+        if MMIO != 0 {
+            let cc = rd32(reg::CC);
+            wr32(reg::CC, cc & !CC_EN);
+            let mut spins = 0u64;
+            while rd32(reg::CSTS) & CSTS_RDY != 0 && spins < 200_000_000 {
+                spins += 1;
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Probe controller-by-controller and register the first namespace whose GPT
+/// contains a SemOS state partition.
+pub fn init_and_register() -> bool {
+    let mut locations = [None; 8];
+    let mut count = 0usize;
+    pci::locations_by_class_any_bus(0x01, 0x08, 0x02, |location| {
+        if count < locations.len() {
+            locations[count] = Some(location);
+            count += 1;
+        }
+    });
+
+    if count == 0 {
+        println!("[nvme] no NVMe controllers on any PCI bus");
+        return false;
+    }
+    println!("[nvme] {} controller(s) found", count);
+
+    for (index, location) in locations.iter().take(count).enumerate() {
+        let Some(location) = location else { continue };
+        println!(
+            "[nvme] probing controller {}/{} at PCI {:02X}:{:02X}.{}",
+            index + 1, count, location.bus, location.slot, location.func
+        );
+        if !init_at(*location) {
+            println!("[nvme] controller {}/{} unusable", index + 1, count);
+            deinit_controller();
+            continue;
+        }
+
+        if let Some((first, blocks)) =
+            kernel_core::drivers::partition::find_named_partition(
+                &NVME,
+                kernel_core::drivers::partition::SEMOS_STATE_PART_NAME,
+            ) {
+            println!(
+                "[nvme] selected controller {}/{} (SEMOS_STATE first={} blocks={})",
+                index + 1,
+                count,
+                first,
+                blocks
+            );
+            return register_with_kernel_core();
+        }
+
+        println!("[nvme] controller {}/{} has no SEMOS_STATE", index + 1, count);
+        deinit_controller();
+    }
+
+    println!("[nvme] no namespace contains SEMOS_STATE");
+    false
+}
+
+pub fn init() -> bool {
+    pci::find_by_class_any_bus(0x01, 0x08, 0x02)
+        .map(init_at)
+        .unwrap_or_else(|| {
+            println!("[nvme] no NVMe controller on any PCI bus");
+            false
+        })
+}
+
+/// Select the first attachable namespace and publish its geometry.
+fn select_namespace() -> bool {
+    unsafe {
+        println!("[nvme] identify nsid 1");
+        NS_ID = 1;
+        if identify_namespace() {
+            return true;
+        }
+    }
+
+    let active = match active_namespace_ids() {
+        Some(ids) => ids,
+        None => {
+            println!("[nvme] Identify active namespace list failed");
+            return false;
+        }
+    };
+    let present = active.iter().filter(|&&nsid| nsid != 0).count();
+    println!("[nvme] active namespace IDs: {:?} ({} non-zero)", active, present);
+    if present == 0 {
+        return false;
+    }
+
+    // An inactive nsid 1 can still appear in the active-list bitmap on some
+    // controllers, but identify has already rejected it above.
+    unsafe {
+        for &nsid in active.iter() {
+            if nsid == 0 || nsid == 1 {
+                continue;
+            }
+            NS_ID = nsid;
+            if identify_namespace() && namespace_capacity().is_some() {
+                return true;
+            }
+        }
+        NS_ID = 0;
+    }
+    false
+}
+
+/// Return `(NSZE, NCAP)` for the currently selected namespace, or `None` when
+/// the identify result is impossible or reports no capacity.
+fn namespace_capacity() -> Option<(u64, u64)> {
+    unsafe {
+        let nsze = u64::from_le_bytes(IDENT.0[0..8].try_into().ok()?);
+        let ncap = u64::from_le_bytes(IDENT.0[8..16].try_into().ok()?);
+        if nsze == 0 || ncap == 0 {
+            return None;
+        }
+        Some((nsze, ncap))
+    }
+}
+
+/// Read the controller's active namespace ID list.
+fn active_namespace_ids() -> Option<[u32; MAX_ACTIVE_NAMESPACES]> {
+    unsafe {
+        let ident_phys = phys_of(&raw const IDENT);
+        for byte in IDENT.0.iter_mut() {
+            *byte = 0;
+        }
+
+        let mut cdw = [0u32; 16];
+        cdw[0] = OP_IDENTIFY;
+        cdw[1] = 0;
+        cdw[6] = ident_phys as u32;
+        cdw[7] = (ident_phys >> 32) as u32;
+        cdw[10] = 2;
+        if submit(true, cdw) != 0 {
+            return None;
+        }
+
+        let mut ids = [0u32; MAX_ACTIVE_NAMESPACES];
+        for (output, value) in ids.iter_mut().zip(IDENT.0.chunks_exact(4)) {
+            *output = u32::from_le_bytes(value.try_into().ok()?);
+        }
+        Some(ids)
+    }
+}
+
+/// Identify one namespace and pull NSZE (block count) + the active LBA format's
 /// block size out of the 4 KiB result.
 fn identify_namespace() -> bool {
     unsafe {
         let ident_phys = phys_of(&raw const IDENT);
-        // Zero the result buffer.
-        for b in IDENT.0.iter_mut() {
-            *b = 0;
+        for byte in IDENT.0.iter_mut() {
+            *byte = 0;
         }
         let mut cdw = [0u32; 16];
         cdw[0] = OP_IDENTIFY;
-        cdw[1] = 1; // nsid = 1
-        cdw[6] = ident_phys as u32; // PRP1 low
-        cdw[7] = (ident_phys >> 32) as u32; // PRP1 high
-        cdw[10] = 0; // CNS = 0 → Identify Namespace
+        cdw[1] = NS_ID;
+        cdw[6] = ident_phys as u32;
+        cdw[7] = (ident_phys >> 32) as u32;
+        cdw[10] = 0;
         let code = submit(true, cdw);
         if code != 0 {
             println!("[nvme] Identify Namespace failed (status 0x{:X})", code);
@@ -313,11 +487,13 @@ fn identify_namespace() -> bool {
         }
 
         let buf = &IDENT.0;
-        // NSZE: u64 at offset 0.
         let nsze = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        // FLBAS: byte 26, low 4 bits = current LBA format index.
+        let ncap = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        if nsze == 0 || ncap == 0 {
+            println!("[nvme] nsid {} is inactive (nsze={} ncap={})", NS_ID, nsze, ncap);
+            return false;
+        }
         let flbas = (buf[26] & 0x0F) as usize;
-        // LBAF entries: 4 bytes each starting at offset 128. LBADS = byte 2.
         let lbads = buf[128 + flbas * 4 + 2] as u32;
         let lba_size = 1usize << lbads;
         NS_BLOCKS = nsze;
@@ -326,8 +502,7 @@ fn identify_namespace() -> bool {
     }
 }
 
-/// Create the I/O completion queue (qid 1) then the I/O submission queue.
-/// The CQ must exist before the SQ that targets it.
+/// Create the I/O completion queue, then its matching submission queue.
 fn create_io_queues() -> bool {
     unsafe {
         let iocq_phys = phys_of(&raw const IO_CQ);
@@ -338,21 +513,17 @@ fn create_io_queues() -> bool {
         }
         let qsm1 = (QDEPTH as u32 - 1) << 16;
 
-        // Create I/O Completion Queue: PRP1 = CQ phys, CDW10 = (size-1)<<16|qid,
-        // CDW11 = PC(bit0)=1, interrupts disabled (we poll).
         let mut cdw = [0u32; 16];
         cdw[0] = OP_CREATE_CQ;
         cdw[6] = iocq_phys as u32;
         cdw[7] = (iocq_phys >> 32) as u32;
         cdw[10] = qsm1 | IO_QID as u32;
-        cdw[11] = 1; // PC = 1
+        cdw[11] = 1;
         if submit(true, cdw) != 0 {
             println!("[nvme] Create I/O CQ failed");
             return false;
         }
 
-        // Create I/O Submission Queue: PRP1 = SQ phys, CDW10 = (size-1)<<16|qid,
-        // CDW11 = PC(bit0)=1 | (cqid<<16).
         let mut cdw = [0u32; 16];
         cdw[0] = OP_CREATE_SQ;
         cdw[6] = iosq_phys as u32;
@@ -367,18 +538,18 @@ fn create_io_queues() -> bool {
     }
 }
 
-/// Read/write one LBA via the I/O queue. `write` selects the direction; data
-/// moves through the page-aligned DATA scratch (PRP1). Returns success.
+/// Read/write one LBA through the shared DMA scratch page.
 unsafe fn rw_one(lba: u64, write: bool) -> bool {
     let data_phys = phys_of(&raw const DATA);
+    let blocks = 1u32;
     let mut cdw = [0u32; 16];
     cdw[0] = if write { OP_NVM_WRITE } else { OP_NVM_READ };
-    cdw[1] = 1; // nsid
+    cdw[1] = NS_ID;
     cdw[6] = data_phys as u32;
     cdw[7] = (data_phys >> 32) as u32;
-    cdw[10] = lba as u32; // SLBA low
-    cdw[11] = (lba >> 32) as u32; // SLBA high
-    cdw[12] = 0; // NLB = 0 → 1 block (0-based)
+    cdw[10] = lba as u32;
+    cdw[11] = (lba >> 32) as u32;
+    cdw[12] = (blocks - 1) | 1 << 31;
     submit(false, cdw) == 0
 }
 
@@ -396,14 +567,14 @@ impl BlockDevice for Nvme {
         if buf.len() < bs {
             return Err(DriverError::BufferTooSmall);
         }
-        let n = buf.len() / bs;
-        for i in 0..n {
+        let blocks = buf.len() / bs;
+        for offset in 0..blocks {
             unsafe {
-                if !rw_one(block + i as u64, false) {
+                if !rw_one(block + offset as u64, false) {
                     return Err(DriverError::IoError);
                 }
-                let off = i * bs;
-                core::ptr::copy_nonoverlapping(DATA.0.as_ptr(), buf[off..].as_mut_ptr(), bs);
+                let start = offset * bs;
+                core::ptr::copy_nonoverlapping(DATA.0.as_ptr(), buf[start..].as_mut_ptr(), bs);
             }
         }
         Ok(())
@@ -414,12 +585,12 @@ impl BlockDevice for Nvme {
         if buf.len() < bs {
             return Err(DriverError::BufferTooSmall);
         }
-        let n = buf.len() / bs;
-        for i in 0..n {
+        let blocks = buf.len() / bs;
+        for offset in 0..blocks {
             unsafe {
-                let off = i * bs;
-                core::ptr::copy_nonoverlapping(buf[off..].as_ptr(), DATA.0.as_mut_ptr(), bs);
-                if !rw_one(block + i as u64, true) {
+                let start = offset * bs;
+                core::ptr::copy_nonoverlapping(buf[start..].as_ptr(), DATA.0.as_mut_ptr(), bs);
+                if !rw_one(block + offset as u64, true) {
                     return Err(DriverError::IoError);
                 }
             }
@@ -440,15 +611,14 @@ impl BlockDevice for Nvme {
 
 pub static NVME: Nvme = Nvme;
 
-/// Register `nvme0` with kernel-core's driver registry (after `init`).
+/// Register the selected NVMe namespace with kernel-core.
 pub fn register_with_kernel_core() -> bool {
     kernel_core::drivers::registry::register_block("nvme0", &NVME)
 }
 
-/// Block count of namespace 1 (valid after `init`).
+/// Block count of the selected namespace.
 pub fn block_count() -> u64 {
     unsafe { NS_BLOCKS }
 }
 
-// Silence unused-const warnings for opcodes kept for completeness.
 const _: u32 = OP_DELETE_SQ;

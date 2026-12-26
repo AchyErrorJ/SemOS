@@ -36,6 +36,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     match args[1].as_str() {
         "init" if args.len() == 3 => init(&args[2]),
+        "clone" if args.len() == 4 => clone(&args[2], &args[3]),
         "hash-object" if args.len() == 4 => {
             let payload = read(&args[3])?;
             let id = write_object(&args[2], "blob", &payload)?;
@@ -69,6 +70,7 @@ fn run(args: &[String]) -> Result<(), String> {
 fn usage() {
     println!("usage:");
     println!("  sem-git init REPO");
+    println!("  sem-git clone REPO HOST:PORT");
     println!("  sem-git hash-object REPO FILE");
     println!("  sem-git write-tree REPO");
     println!("  sem-git commit REPO MESSAGE");
@@ -334,6 +336,81 @@ fn status(repo: &str) -> Result<(), String> {
         queue.iter().filter(|&&b| b == b'\n').count()
     };
     println!("outgoing {}", pending);
+    Ok(())
+}
+
+fn get(host: &str, port: u16, path: &str) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = TcpStream::connect(host, port).map_err(|_| "TCP connect failed")?;
+    let header = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        path, host
+    );
+    stream.write_all(header.as_bytes()).map_err(|_| "HTTP header write failed")?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).map_err(|_| "HTTP response read failed")?;
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("invalid mirror response")?;
+    let status = core::str::from_utf8(&response[..header_end])
+        .ok()
+        .and_then(|text| text.lines().next())
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or("mirror response has no status")?;
+    Ok((status, response[header_end + 4..].to_vec()))
+}
+
+fn fetch_object(repo: &str, host: &str, port: u16, id: &ObjectId) -> Result<usize, String> {
+    if fs::stat(&object_path(repo, id)).is_some() {
+        return Ok(0);
+    }
+    let text = hex(id);
+    let (status, loose) = get(host, port, &format!("/objects/{}", text))?;
+    if status != 200 {
+        return Err(format!("mirror object {} returned HTTP {}", text, status));
+    }
+    let raw = decode_loose(&loose).ok_or("mirror object is not a supported loose object")?;
+    let zero = raw.iter().position(|&byte| byte == 0).ok_or("invalid mirror object")?;
+    let header = core::str::from_utf8(&raw[..zero]).map_err(|_| "invalid mirror object header")?;
+    let (kind, _) = header.split_once(' ').ok_or("invalid mirror object kind")?;
+    if hash_object(kind, &raw[zero + 1..]) != *id {
+        return Err("mirror object hash mismatch".into());
+    }
+    mkdir(&git_path(repo, &format!("objects/{}", &text[..2])))?;
+    write(&object_path(repo, id), &loose)?;
+    let mut fetched = 1;
+    if let Some(Commit { tree, parent }) = parse_commit(&raw) {
+        fetched += fetch_object(repo, host, port, &tree)?;
+        if let Some(parent) = parent {
+            fetched += fetch_object(repo, host, port, &parent)?;
+        }
+    } else if let Some(entries) = tree_entries(&raw) {
+        for entry in entries {
+            fetched += fetch_object(repo, host, port, &entry.id)?;
+        }
+    }
+    Ok(fetched)
+}
+
+fn clone(repo: &str, hostport: &str) -> Result<(), String> {
+    let (host, port) = hostport.rsplit_once(':').ok_or("remote must be HOST:PORT")?;
+    let port = port.parse().map_err(|_| "remote port is invalid")?;
+    init(repo)?;
+    write(&remote_path(repo), hostport.as_bytes())?;
+    let (status, body) = get(host, port, "/refs/heads/master")?;
+    if status == 404 {
+        println!("remote mirror is empty");
+        return Ok(());
+    }
+    if status != 200 {
+        return Err(format!("mirror HEAD returned HTTP {}", status));
+    }
+    let text = core::str::from_utf8(&body).map_err(|_| "mirror HEAD is not UTF-8")?;
+    let tip = parse_hex(text.trim()).ok_or("mirror HEAD is malformed")?;
+    let fetched = fetch_object(repo, host, port, &tip)?;
+    write(&ref_path(repo), format!("{}\n", hex(&tip)).as_bytes())?;
+    println!("cloned {} objects", fetched);
     Ok(())
 }
 

@@ -19,6 +19,7 @@
 //! work products, and multi-CGU parallelism remain outside this driver's scope.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -29,6 +30,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use rustc_codegen_ssa::{CodegenResults, CrateInfo};
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_middle::dep_graph::{WorkProduct, WorkProductId};
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::mono::MonoItem;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
@@ -80,6 +82,7 @@ pub(crate) fn run_aot(tcx: TyCtxt<'_>) -> Box<OngoingCodegen> {
     let mut module: UnwindModule<ObjectModule> = UnwindModule::new(ObjectModule::new(builder), true);
 
     let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let mut defined_functions = BTreeSet::new();
     for cgu in cgus.iter() {
         let mono_items = cgu.items_in_deterministic_order(tcx);
         super::predefine_mono_items(tcx, &mut module, &mono_items);
@@ -92,6 +95,16 @@ pub(crate) fn run_aot(tcx: TyCtxt<'_>) -> Box<OngoingCodegen> {
         for (mono_item, _data) in &mono_items {
             match mono_item {
                 MonoItem::Fn(instance) => {
+                    if tcx
+                        .codegen_instance_attrs(instance.def)
+                        .flags
+                        .contains(CodegenFnAttrFlags::NAKED)
+                    {
+                        continue;
+                    }
+                    if !defined_functions.insert(tcx.symbol_name(*instance).name) {
+                        continue;
+                    }
                     let f = crate::base::codegen_fn(
                         tcx,
                         cgu.name(),
@@ -217,49 +230,7 @@ pub(crate) fn run_aot(tcx: TyCtxt<'_>) -> Box<OngoingCodegen> {
     Box::new(OngoingCodegen { crate_info })
 }
 
-/// Pre-assembled machine code for well-known external syscall symbols. The
-/// SysV arg registers (rdi/rsi/rdx) already match the SemOS syscall ABI for
-/// <=3 args, so each stub just loads the syscall number into eax and issues
-/// `syscall`, then returns (rax already holds the kernel's return value).
-pub(crate) fn known_stub(name: &str) -> Option<&'static [u8]> {
-    match name {
-        // sys_write(fd, buf, len): use SYS_FWRITE = 13, not SYS_WRITE = 0.
-        // SemOS SYS_WRITE is a 2-arg convenience syscall; SYS_FWRITE matches
-        // this POSIX-shaped three-argument external ABI.
-        "sys_write" => Some(&[0xB8, 0x0D, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]),
-        "sys_exit" => Some(&[0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]),
-        "sys_mmap_anon" => Some(&[0xB8, 0x27, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]),
-        "sys_open" => Some(&[0xB8, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]),
-        "sys_close" => Some(&[0xB8, 0x0B, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]),
-        "sys_fread" => Some(&[0xB8, 0x0C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]),
-        // memset(dst=rdi, val=esi, n=rdx) -> dst.
-        "memset" => Some(&[
-            0x49, 0x89, 0xF8, 0x89, 0xF0, 0x48, 0x89, 0xD1, 0xFC, 0xF3, 0xAA, 0x4C, 0x89, 0xC0,
-            0xC3,
-        ]),
-        // memcpy(dst=rdi, src=rsi, n=rdx) -> dst.
-        "memcpy" => Some(&[
-            0x49, 0x89, 0xF8, 0x48, 0x89, 0xD1, 0xFC, 0xF3, 0xA4, 0x4C, 0x89, 0xC0, 0xC3,
-        ]),
-        // memcmp(a=rdi, b=rsi, n=rdx) -> i32.
-        "memcmp" => Some(&[
-            0x48, 0x85, 0xD2, 0x74, 0x13, 0x48, 0x89, 0xD1, 0xFC, 0xF3, 0xA6, 0x74, 0x0B, 0x0F,
-            0xB6, 0x47, 0xFF, 0x0F, 0xB6, 0x56, 0xFF, 0x29, 0xD0, 0xC3, 0x31, 0xC0, 0xC3,
-        ]),
-        // memmove chooses backward copying for overlapping dst > src ranges and
-        // always restores the direction flag before returning the destination.
-        "memmove" => Some(&[
-            0x49, 0x89, 0xF8, 0x48, 0x39, 0xF7, 0x76, 0x13, 0x48, 0x8D, 0x7C, 0x17, 0xFF,
-            0x48, 0x8D, 0x74, 0x16, 0xFF, 0x48, 0x89, 0xD1, 0xFD, 0xF3, 0xA4, 0xFC, 0xEB,
-            0x06, 0x48, 0x89, 0xD1, 0xFC, 0xF3, 0xA4, 0x4C, 0x89, 0xC0, 0xC3,
-        ]),
-        "strlen" => Some(&[
-            0x31, 0xC0, 0x80, 0x3C, 0x07, 0x00, 0x74, 0x05, 0x48, 0xFF, 0xC0, 0xEB, 0xF5,
-            0xC3,
-        ]),
-        _ => None,
-    }
-}
+pub(crate) use super::aot_semos_stubs::known_stub;
 
 
 fn append_archive_member(archive: &mut Vec<u8>, name: &str, bytes: &[u8]) {

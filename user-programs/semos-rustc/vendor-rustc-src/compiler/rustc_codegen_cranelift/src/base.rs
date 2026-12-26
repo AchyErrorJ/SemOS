@@ -54,6 +54,14 @@ pub(crate) fn codegen_fn<'tcx>(
         String::from_utf8_lossy(&buf).into_owned()
     });
 
+    let fn_abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
+    let symbol_name = if fn_abi.conv == rustc_abi::CanonAbi::Interrupt(rustc_abi::InterruptKind::X86) {
+        let suffix = if fn_abi.args.len() == 2 { "_err" } else { "" };
+        format!("{}__semos_interrupt_body{}", symbol_name, suffix)
+    } else {
+        symbol_name
+    };
+
     // Declare function
     let sig = get_function_sig(tcx, module.target_config().default_call_conv, instance);
     let func_id = module.declare_function(&symbol_name, Linkage::Local, &sig).unwrap();
@@ -74,8 +82,6 @@ pub(crate) fn codegen_fn<'tcx>(
     let start_block = bcx.create_block();
     let block_map: IndexVec<BasicBlock, Block> =
         (0..mir.basic_blocks.len()).map(|_| bcx.create_block()).collect();
-
-    let fn_abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
 
     // Make FunctionCx
     let target_config = module.target_config();

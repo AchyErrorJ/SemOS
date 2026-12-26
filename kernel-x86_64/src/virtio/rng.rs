@@ -92,7 +92,7 @@ fn phys_of(virt: u64) -> u64 {
 /// Probe + init. Returns true when the device is present and the queue is
 /// live (FEATURES_OK skipped on the legacy path, like block.rs).
 pub fn init() -> bool {
-    let loc = match pci::find_first(VIRTIO_VENDOR_ID, VIRTIO_RNG_DEVICE_ID) {
+    let loc = match pci::find_first_any_bus(VIRTIO_VENDOR_ID, VIRTIO_RNG_DEVICE_ID) {
         Some(l) => l,
         None => return false,
     };

@@ -1149,47 +1149,19 @@ pub fn init(boot_info: &bootloader_api::BootInfo) {
     unsafe { BOOT_CR3 = cr3; }
     println!("    Active CR3 (PML4):      0x{:016X}", cr3);
 
-    // Seed the page table frame pool from usable memory
-    // We take frames from the end of usable memory to avoid conflicts
-    // with the security pools (which use the start of the largest region)
-    use bootloader_api::info::MemoryRegionKind;
     let mut frames_added = 0;
 
-    for region in boot_info.memory_regions.iter() {
-        if region.kind != MemoryRegionKind::Usable {
-            continue;
-        }
-        // Skip the legacy BIOS conventional memory (under 1 MiB) — it's
-        // technically "usable" but contains the IVT, BDA, EBDA, video
-        // buffer, etc. We don't want to put page tables there. Also, its
-        // boundaries are typically not page-aligned (e.g. 0..0x9FC00),
-        // which would yield misaligned frames.
-        if region.end <= 0x100_000 {
-            continue;
-        }
-        // Round endpoints to page boundaries: start UP, end DOWN. This
-        // guarantees every produced frame address is page-aligned, even if
-        // the BIOS reports oddly-shaped regions.
-        let start_aligned = (region.start + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
-        let end_aligned = region.end & !(PAGE_SIZE_4K - 1);
-        if end_aligned <= start_aligned {
-            continue;
-        }
-        let size = end_aligned - start_aligned;
-        if size < (MAX_PT_FRAMES as u64 * PAGE_SIZE_4K) {
-            continue; // Too small
-        }
-
-        // Take frames from the end of this region (now guaranteed aligned).
+    {
+        let (pt_pool_start, _) = crate::memory::page_table_pool_range()
+            .expect("Page table pool range is not initialized");
         let mut pool = PT_POOL.lock();
-        let start = end_aligned - (MAX_PT_FRAMES as u64 * PAGE_SIZE_4K);
+        let start = pt_pool_start;
         for i in 0..MAX_PT_FRAMES {
             let addr = start + (i as u64 * PAGE_SIZE_4K);
             if pool.push(addr) {
                 frames_added += 1;
             }
         }
-        break; // Only need frames from one region
     }
 
     println!("    Page table frame pool:  {} frames ({} KB)",

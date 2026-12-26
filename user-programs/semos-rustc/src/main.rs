@@ -260,6 +260,63 @@ fn sysroot_extern_args() -> Vec<String> {
     out
 }
 
+/// On-box builds emit one combined artifact per dependency named
+/// `lib<crate>.rlib`. Cargo passes emitted metadata paths as ExactPaths
+/// externs, but the AOT backend embeds metadata inside that combined rlib.
+/// Prefer the combined rlib whenever it exists; otherwise keep Cargo's exact
+/// path intact.
+fn rewrite_dependency_extern_args(args: &mut [String]) {
+    let mut args = args.iter_mut();
+    while let Some(arg) = args.next() {
+        if arg != "--extern" {
+            continue;
+        }
+
+        let Some(spec) = args.next() else {
+            return;
+        };
+        let Some((name, path)) = spec.split_once('=') else {
+            continue;
+        };
+        if !path.starts_with("/src/deps/lib") || !path.ends_with(".rmeta") {
+            continue;
+        }
+        let dependency_dir = "/src/deps/";
+        if !path.ends_with(".rmeta") {
+            continue;
+        }
+
+        let Some(stem) = path
+            [dependency_dir.len()..]
+            .strip_suffix(".rmeta") else {
+            continue;
+        };
+        let prefix = stem.rsplit_once('-').map(|(prefix, _hash)| prefix).unwrap_or(stem);
+        let mut candidates = [String::new(), String::new(), String::new()];
+        candidates[0].push_str(dependency_dir);
+        candidates[0].push_str(prefix);
+        candidates[0].push_str(".rlib");
+        candidates[1].push_str(dependency_dir);
+        candidates[1].push_str(stem);
+        candidates[1].push_str(".rlib");
+        candidates[2].push_str(dependency_dir);
+        candidates[2].push_str(prefix);
+        candidates[2].push_str(".rlib");
+        let sibling = candidates
+            .into_iter()
+            .find(|candidate| semos_std::path::Path::new(candidate).exists());
+        let Some(sibling) = sibling else {
+            continue;
+        };
+
+        let mut replacement = String::from(name);
+        replacement.push('=');
+        replacement.push_str(&sibling);
+        println!("[deps] {}={sibling}", name);
+        *spec = replacement;
+    }
+}
+
 semos_std::main!(fn main() {
     // Skip argv[0] like rustc_driver_impl::run_compiler does internally.
     let argv: Vec<String> = semos_std::env::args().into_iter().skip(1).collect();
@@ -297,6 +354,7 @@ semos_std::main!(fn main() {
     // Prepend the binary name back since run_compiler strips argv[0].
     let mut args: Vec<String> = vec![String::from("semos-rustc")];
     args.extend(argv);
+    rewrite_dependency_extern_args(&mut args);
 
     // M27 DEMO 80: auto-inject `--extern <crate>=/sysroot/<lib...>.rmeta` for
     // every crate staged in the SATA sysroot blob, so `semos-rustc /hello.rs`
