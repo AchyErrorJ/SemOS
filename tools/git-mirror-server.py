@@ -30,6 +30,23 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
             os.unlink(temporary)
 
 
+def stored_zlib(raw: bytes) -> bytes:
+    output = bytearray(b"\x78\x01")
+    offset = 0
+    while True:
+        chunk = raw[offset:offset + 65535]
+        final = offset + len(chunk) == len(raw)
+        output.append(1 if final else 0)
+        output.extend(len(chunk).to_bytes(2, "little"))
+        output.extend((~len(chunk) & 0xFFFF).to_bytes(2, "little"))
+        output.extend(chunk)
+        if final:
+            break
+        offset += len(chunk)
+    output.extend(zlib.adler32(raw).to_bytes(4, "big"))
+    return bytes(output)
+
+
 def split_object(raw: bytes) -> tuple[bytes, bytes]:
     header, payload = raw.split(b"\0", 1)
     kind, length = header.split(b" ", 1)
@@ -101,6 +118,29 @@ def main() -> None:
     mirror = Mirror(args.repo)
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            try:
+                if self.path == "/refs/heads/master":
+                    body = (mirror.repo / "refs/heads/master").read_bytes()
+                elif self.path.startswith("/objects/"):
+                    oid = self.path.removeprefix("/objects/")
+                    if not HEX40.fullmatch(oid):
+                        raise ValueError("invalid object id")
+                    compressed = (mirror.repo / "objects" / oid[:2] / oid[2:]).read_bytes()
+                    body = stored_zlib(zlib.decompress(compressed))
+                else:
+                    raise FileNotFoundError(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (OSError, ValueError, zlib.error) as error:
+                body = str(error).encode()
+                self.send_response(404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
         def do_POST(self) -> None:
             try:
                 length = int(self.headers.get("Content-Length", "0"))

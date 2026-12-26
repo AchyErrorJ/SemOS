@@ -179,8 +179,13 @@ pub fn read_link<P: AsRef<crate::path::Path>>(path: P) -> io::Result<crate::path
 /// Enumerate the read-only sysroot blob; other directories remain empty until
 /// the general filesystem grows directory iteration.
 pub fn read_dir<P: AsRef<crate::path::Path>>(path: P) -> io::Result<ReadDir> {
+    use crate::arch::{
+        SYS_READDIR, syscall3, syscall4,
+    };
+
     let mut entries = Vec::new();
-    if path.as_ref().as_str().trim_end_matches('/') == "/sysroot" {
+    let dir_path = path.as_ref().as_str();
+    if dir_path.trim_end_matches('/') == "/sysroot" {
         let mut idx = 0u64;
         loop {
             let mut name = [0u8; 128];
@@ -201,6 +206,44 @@ pub fn read_dir<P: AsRef<crate::path::Path>>(path: P) -> io::Result<ReadDir> {
             }
             idx += 1;
         }
+    } else {
+        let dir = crate::path::Path::new(dir_path).canonicalize_lexical();
+        let dir = dir.as_str();
+        let fd = open_raw(dir, open_flags::DIRECTORY).ok_or_else(io::Error::other)?;
+        let mut idx = 0u64;
+        loop {
+            let mut name = [0u8; 256];
+            let len = unsafe {
+                syscall4(SYS_READDIR, fd, idx, name.as_mut_ptr() as u64, name.len() as u64)
+            };
+            if len == u64::MAX {
+                close_raw(fd);
+                return Err(io::Error::other());
+            }
+            if len == 0 {
+                break;
+            }
+            let name_len = usize::try_from(len).unwrap_or(name.len());
+            let name_len = name_len.min(name.len());
+            let name = core::str::from_utf8(&name[..name_len])
+                .map_err(|_| {
+                    close_raw(fd);
+                    io::Error::other()
+                })?;
+            if name.is_empty() || name.contains('/') {
+                close_raw(fd);
+                return Err(io::Error::other());
+            }
+            let mut full_path = String::from(dir.trim_end_matches('/'));
+            full_path.push('/');
+            full_path.push_str(name);
+            entries.push(DirEntry {
+                path: crate::path::PathBuf::from(full_path),
+                file_name: String::from(name),
+            });
+            idx += 1;
+        }
+        close_raw(fd);
     }
     Ok(ReadDir { entries: entries.into_iter() })
 }

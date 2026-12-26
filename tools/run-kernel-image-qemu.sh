@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+mkdir -p "$ROOT/out"
+exec 9>"$ROOT/out/kernel-image-qemu.lock"
+flock -n 9 || {
+  echo "another kernel-image QEMU run is active ($(cat "$ROOT/out/kernel-image-qemu.lock.pid" 2>/dev/null))"
+  exit 1
+}
+echo $$ >"$ROOT/out/kernel-image-qemu.lock.pid"
 IMG="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
 ELF="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64"
 SOURCE="$ROOT/out/semos-kernel-image-source.tar"
@@ -34,7 +42,8 @@ if [ "${FRESH:-0}" = 1 ]; then
   rm -rf "$REPO"
 fi
 python3 "$ROOT/tools/make-kernel-image-resume.py" \
-  --plan "$PLAN" --mirror "$REPO" --output "$CHECKPOINT" || exit 1
+  --plan "$PLAN" --mirror "$REPO" --generated /tmp/semos-kernel-image-host-plan/src/out \
+  --output "$CHECKPOINT" || exit 1
 SOURCE_HASH=$(sha256sum "$SOURCE" | cut -c1-16)
 RUNTIME_HASH=$(sha256sum "$RUNTIME" | cut -c1-16)
 CHECKPOINT_HASH=$(sha256sum "$CHECKPOINT" | cut -c1-16)
@@ -46,6 +55,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
     exit 1
   }
   (cd "$ROOT/user-programs/sem-sh" && cargo build --release) || exit 1
+  (cd "$ROOT/user-programs/sem-git" && cargo build --release) || exit 1
   (cd "$ROOT/user-programs/semos-rustc" && cargo build --release) || exit 1
   (cd "$ROOT/kernel-x86_64" && SEMOS_SOURCE_TEST_HASH="$SOURCE_HASH" SEMOS_RUNTIME_TEST_HASH="$RUNTIME_HASH" SEMOS_CHECKPOINT_TEST_HASH="$CHECKPOINT_HASH" cargo build --release --features kernel-image-test) || exit 1
   (cd "$ROOT/x86_64-runner" && cargo run --release) || exit 1
@@ -109,6 +119,13 @@ wait_for 'inputs verified; starting 79-crate build' 1800 || fail 'source or asse
 wait_for '(^|sem-sh\$ )KERNEL_IMAGE_BUILD_PASS' 28800 || fail 'on-box 79-crate build failed'
 wait_for '(^|sem-sh\$ )KERNEL_IMAGE_LINK_PASS' 3600 || fail 'on-box kernel link failed'
 wait_for 'script complete' 1200 || fail 'kernel image export did not complete'
+
+kill "$QPID" 2>/dev/null || true
+wait "$QPID" 2>/dev/null || true
+QPID=
+kill "$CATPID" 2>/dev/null || true
+wait "$CATPID" 2>/dev/null || true
+CATPID=
 
 git --git-dir="$REPO" cat-file -e master:semantic-os-x86_64-onbox || fail 'exported kernel is absent from SemOS Git'
 git --git-dir="$REPO" archive master | tar -x -C "$ONBOX_DIR" || fail 'could not extract exported kernel'

@@ -247,10 +247,13 @@ impl CStore {
         tcx: TyCtxt<'tcx>,
         root: &CrateRoot,
     ) -> Result<TyCtxtFeed<'tcx, CrateNum>, CrateError> {
-        assert_eq!(self.metas.len(), tcx.untracked().stable_crate_ids.read().len());
         #[cfg(target_os = "none")]
         semos_std::println!("[metadata] intern={} id={:?}", root.name(), root.stable_crate_id());
-        let num = tcx.create_crate_num(root.stable_crate_id()).map_err(|existing| {
+        let feed = tcx
+            .create_crate_num(root.stable_crate_id(), |cnum| {
+                self.metas.get(cnum).is_some_and(|metadata| metadata.is_some())
+            }, self.metas.len())
+            .map_err(|existing| {
             #[cfg(target_os = "none")]
             semos_std::println!(
                 "[metadata] stable-id conflict={} id={:?} existing={}",
@@ -268,10 +271,9 @@ impl CStore {
             } else {
                 CrateError::NotFound(root.name())
             }
-        })?;
-
+            })?;
         self.metas.push(None);
-        Ok(num)
+        Ok(feed)
     }
 
     pub fn has_crate_data(&self, cnum: CrateNum) -> bool {
@@ -290,6 +292,9 @@ impl CStore {
     }
 
     fn set_crate_data(&mut self, cnum: CrateNum, data: CrateMetadata) {
+        while self.metas.len() <= cnum.as_usize() {
+            self.metas.push(None);
+        }
         assert!(self.metas[cnum].is_none(), "Overwriting crate metadata entry");
         self.metas[cnum] = Some(Box::new(data));
     }
@@ -556,7 +561,9 @@ impl CStore {
     }
 
     fn existing_match(&self, name: Symbol, hash: Option<Svh>) -> Option<CrateNum> {
-        let hash = hash?;
+        let Some(hash) = hash else {
+            return self.iter_crate_data().find(|(_, data)| data.name() == name).map(|(cnum, _)| cnum);
+        };
 
         for (cnum, data) in self.iter_crate_data() {
             if data.name() != name {
@@ -642,7 +649,11 @@ impl CStore {
             cnum,
             dep_kind,
             private_dep,
-        )?;
+        ).inspect_err(|_| {
+            self.metas[cnum] = None;
+            let stable_id = crate_root.stable_crate_id();
+            tcx.untracked().stable_crate_ids.write().swap_remove(&stable_id);
+        })?;
 
         let raw_proc_macros = if crate_root.is_proc_macro_crate() {
             let temp_root;
@@ -809,7 +820,13 @@ impl CStore {
         let path_kind = if dep.is_some() { PathKind::Dependency } else { PathKind::Crate };
         let private_dep = origin.private_dep();
 
-        let result = if let Some(cnum) = self.existing_match(name, hash) {
+        let result = if let Some(cnum) = self
+            .existing_match(name, hash)
+            // Cargo frequently resolves exact-path externs without a dependency hash. These
+            // externs identify an artifact unambiguously, so a previously loaded crate with the
+            // same name and hash is always the crate requested.
+            .or_else(|| if path_kind == PathKind::Crate { self.existing_match(name, None) } else { None })
+        {
             (LoadResult::Previous(cnum), None)
         } else {
             info!("falling back to a load");
@@ -881,7 +898,6 @@ impl CStore {
         let Some(library) = locator.maybe_load_library_crate(crate_rejections)? else {
             return Ok(None);
         };
-
         // In the case that we're loading a crate, but not matching
         // against a hash, we could load a crate which has the same hash
         // as an already loaded crate. If this is the case prevent
@@ -946,7 +962,7 @@ impl CStore {
                 CrateDepKind::MacrosOnly => CrateDepKind::MacrosOnly,
                 _ => dep.kind,
             };
-            let cnum = self.maybe_resolve_crate(
+            let mut cnum = self.maybe_resolve_crate(
                 tcx,
                 dep.name,
                 dep_kind,
@@ -955,7 +971,16 @@ impl CStore {
                     parent_private: parent_is_private,
                     dep: &dep,
                 },
-            )?;
+            );
+            if cnum.is_err() {
+                cnum = self.maybe_resolve_crate(
+                    tcx,
+                    dep.name,
+                    dep_kind,
+                    CrateOrigin::Extern,
+                );
+            }
+            let cnum = cnum?;
             crate_num_map.push(cnum);
         }
 

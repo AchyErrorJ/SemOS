@@ -1024,7 +1024,11 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
         FreezeLock::new(Box::new(CStore::new(compiler.codegen_backend.metadata_loader())) as _);
     let definitions = FreezeLock::new(Definitions::new(stable_crate_id));
 
-    let stable_crate_ids = FreezeLock::new(StableCrateIdMap::default());
+    let stable_crate_ids = FreezeLock::new({
+        let mut stable_crate_ids = StableCrateIdMap::default();
+        stable_crate_ids.insert(stable_crate_id, LOCAL_CRATE);
+        stable_crate_ids
+    });
     let untracked =
         Untracked { cstore, source_span: AppendOnlyIndexVec::new(), definitions, stable_crate_ids };
 
@@ -1089,7 +1093,7 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
             current_gcx,
             jobserver_proxy,
             |tcx| {
-                let feed = tcx.create_crate_num(stable_crate_id).unwrap();
+                let feed = tcx.create_crate_num(stable_crate_id, |_| false, 0).unwrap();
                 assert_eq!(feed.key(), LOCAL_CRATE);
                 feed.crate_name(crate_name);
 

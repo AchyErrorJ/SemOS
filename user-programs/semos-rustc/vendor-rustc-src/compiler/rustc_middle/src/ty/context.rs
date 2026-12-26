@@ -2202,14 +2202,22 @@ impl<'tcx> TyCtxt<'tcx> {
     pub fn create_crate_num(
         self,
         stable_crate_id: StableCrateId,
+        is_crate_loaded: impl Fn(CrateNum) -> bool,
+        next_crate_num: usize,
     ) -> Result<TyCtxtFeed<'tcx, CrateNum>, CrateNum> {
-        if let Some(&existing) = self.untracked().stable_crate_ids.read().get(&stable_crate_id) {
-            return Err(existing);
+        let mut stable_crate_ids = self.untracked().stable_crate_ids.write();
+        if let Some(&existing) = stable_crate_ids.get(&stable_crate_id) {
+            if existing == LOCAL_CRATE {
+                return Ok(TyCtxtFeed { key: existing, tcx: self });
+            }
+            if is_crate_loaded(existing) {
+                return Err(existing);
+            }
+            stable_crate_ids.remove(&stable_crate_id);
         }
-
-        let num = CrateNum::new(self.untracked().stable_crate_ids.read().len());
-        self.untracked().stable_crate_ids.write().insert(stable_crate_id, num);
-        Ok(TyCtxtFeed { key: num, tcx: self })
+        let cnum = CrateNum::new(next_crate_num);
+        stable_crate_ids.insert(stable_crate_id, cnum);
+        Ok(TyCtxtFeed { key: cnum, tcx: self })
     }
 
     pub fn iter_local_def_id(self) -> impl Iterator<Item = LocalDefId> {

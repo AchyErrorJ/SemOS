@@ -24,7 +24,7 @@ def main():
             if not member.endswith(".asm.o"):
                 continue
             data = subprocess.check_output(["ar", "p", str(rlib), member])
-            name = f"asm/{len(asm_files):03}-{rlib.stem}.o"
+            name = f"runtime-import/asm/{len(asm_files):03}-{rlib.stem}.o"
             asm_files.append((name, data))
 
     command = [
@@ -42,7 +42,7 @@ def main():
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(args.output, "w", format=tarfile.USTAR_FORMAT) as tar:
-        for name, data in [("kernel-image-link.plan", plan), *asm_files]:
+        for name, data in [("runtime-import/kernel-image-link.plan", plan), *asm_files]:
             info = tarfile.TarInfo(name)
             info.mode = 0o644
             info.size = len(data)
