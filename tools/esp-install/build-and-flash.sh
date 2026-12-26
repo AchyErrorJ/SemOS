@@ -34,10 +34,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
 ESP="${ESP:-/boot/efi}"
-EXTRACT="$REPO_ROOT/tools/esp-install/extract-semos-uefi.py"
+SEMOS_BUILD="$REPO_ROOT/tools/semos-build/semos-build"
 INSTALL="$REPO_ROOT/tools/esp-install/install-semos-esp.sh"
 IMG="$REPO_ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
 KERNEL_ELF="$REPO_ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64"
+
+rustc --edition=2021 -o "$SEMOS_BUILD" "$REPO_ROOT/tools/semos-build/src/main.rs"
 
 # User programs embedded into the kernel via include_bytes! that build with the
 # plain kernel toolchain. The special trees (compiler/, cg-clif-hello, semos-cc,
@@ -113,7 +115,7 @@ if [[ "$DO_BUILD" == "1" ]]; then
   if [[ "$FULL_INSTALL" == "1" ]]; then
     log "Building M22b chainstub and chainloader-enabled UEFI image"
     ( cd tools/chainstub && cargo build --release )
-    python3 tools/make-m22b-image.py \
+    "$SEMOS_BUILD" make-m22b-image \
       "$IMG" \
       "$REPO_ROOT/tools/chainstub/target/x86_64-unknown-uefi/release/semos-chainstub.efi" \
       "$REPO_ROOT/out/semos-m22b.img"
@@ -161,7 +163,7 @@ fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-python3 "$EXTRACT" "$IMG" "$TMP"
+"$SEMOS_BUILD" extract-semos-uefi "$IMG" "$TMP"
 
 TS="$(date +%Y%m%d-%H%M%S)"
 printf '\nPlanned kernel-only ESP update:\n'

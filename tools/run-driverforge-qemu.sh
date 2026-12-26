@@ -12,6 +12,9 @@
 #   boot 3 (kernel B, promoted): entropy proof again after a plain reboot.
 set -u
 ROOT=/tmp/SemOS-main
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 OUTD="$ROOT/out"
 DISK="$OUTD/forge-disk.img"
 IMGA="$OUTD/image-a.img"
@@ -28,7 +31,7 @@ for f in "$IMGA" "$IMGB" "$OUTD/sysroot.img"; do
 done
 
 rm -f "$DISK"
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" "$IMGB" RNG-B || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" "$IMGB" RNG-B || exit 1
 
 boot() { # $1=boot-image $2=logfile $3=success-regex
   cp "$HOME/qemu-root/usr/share/OVMF/OVMF_VARS_4M.fd" "$OVMF_VARS"
@@ -67,15 +70,7 @@ boot() { # $1=boot-image $2=logfile $3=success-regex
 }
 
 extract_slot() {
-  python3 - "$DISK" "$1" "$2" "$3" <<'PYEOF'
-import sys
-disk, lba, out, n = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-with open(disk, "rb") as f:
-    f.seek(lba * 512)
-    data = f.read(n)
-open(out, "wb").write(data)
-print("extracted %d bytes from LBA %d -> %s" % (len(data), lba, out))
-PYEOF
+  "$SEMOS_BUILD" raw extract-sector "$DISK" "$1" "$3" "$2"
 }
 
 echo "===== boot 1 (kernel A, no rng driver): stage candidate ====="

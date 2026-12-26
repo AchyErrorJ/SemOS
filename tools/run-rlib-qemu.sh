@@ -10,15 +10,17 @@ OVMF_CODE="$QEMUR/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS=/tmp/OVMF_VARS_RLIB.fd
 LOG=/tmp/rlib-boot.log
 REPO=/tmp/semos-rlib-mirror.git
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
 CPU_ARGS=(-cpu max)
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then CPU_ARGS=(-enable-kvm -cpu host); fi
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs"
 for file in "$IMG" "$ROOT/out/sysroot.img" "$OVMF_CODE"; do
   [ -f "$file" ] || { echo "missing $file"; exit 1; }
 done
 rm -f "$DISK"
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" || exit 1
 rm -rf "$REPO"
-python3 "$ROOT/tools/git-mirror-server.py" --repo "$REPO" --bind 127.0.0.1 --port 9419 >/tmp/rlib-git-server.log 2>&1 &
+"$SEMOS_BUILD" git-mirror-server --repo "$REPO" --bind 127.0.0.1 --port 9419 >/tmp/rlib-git-server.log 2>&1 &
 SERVER=$!
 sleep 1
 rm -f "$LOG" /tmp/rlib.in /tmp/rlib.out

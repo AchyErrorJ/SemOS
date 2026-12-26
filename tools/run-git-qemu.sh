@@ -3,6 +3,9 @@
 # compatibility with real git fsck/log on the host's bare mirror.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 IMG="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
 DISK="$ROOT/out/git-test-disk.img"
 REPO=/tmp/sem-git-qemu-mirror.git
@@ -18,7 +21,7 @@ for f in "$IMG" "$ROOT/out/sysroot.img" "$OVMF_CODE"; do
 done
 rm -f "$DISK"
 rm -rf "$REPO" /tmp/sem-git-qemu-server.log
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" || exit 1
 
 boot() {
   local log="$1"
@@ -77,7 +80,7 @@ echo '===== boot 1: offline commit queues; second commit catches up ====='
 boot /tmp/sg-boot1.log || fail "boot1 did not reach shell" /tmp/sg-boot1.log
 wait_for /tmp/sg-boot1.log 'outgoing 1' || fail "outgoing queue missing" /tmp/sg-boot1.log
 
-python3 "$ROOT/tools/git-mirror-server.py" --repo "$REPO" --bind 127.0.0.1 --port 9419 \
+"$SEMOS_BUILD" git-mirror-server --repo "$REPO" --bind 127.0.0.1 --port 9419 \
   > /tmp/sem-git-qemu-server.log 2>&1 &
 SERVER=$!
 trap 'kill "$SERVER" 2>/dev/null || true' EXIT
@@ -97,11 +100,6 @@ stop_boot
 git --git-dir="$REPO" fsck --no-dangling || exit 1
 git --git-dir="$REPO" log --oneline --all || exit 1
 git --git-dir="$REPO" cat-file -p master:hello.txt || exit 1
-python3 - "$REPO" <<'PY'
-from pathlib import Path
-import sys
-repo=Path(sys.argv[1])
-print('mirror_repo_bytes',sum(p.stat().st_size for p in (repo/'objects').rglob('*') if p.is_file()))
-PY
+"$SEMOS_BUILD" raw git-mirror-size "$REPO"
 grep -a 'pushed \|outgoing ' /tmp/sg-boot*.log
 echo 'VERDICT: PASS'

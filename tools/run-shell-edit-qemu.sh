@@ -9,14 +9,16 @@ QEMUR="$HOME/qemu-root/usr"
 QEMU="$QEMUR/bin/qemu-system-x86_64"
 OVMF_CODE="$QEMUR/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS=/tmp/OVMF_VARS_SHELL_EDIT.fd
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
 CPU_ARGS=(-cpu max)
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then CPU_ARGS=(-enable-kvm -cpu host); fi
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs"
 
 for f in "$IMG" "$ROOT/out/sysroot.img" "$OVMF_CODE"; do
   [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 rm -f "$DISK" /tmp/se-boot.log
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" || exit 1
 cp "$QEMUR/share/OVMF/OVMF_VARS_4M.fd" "$OVMF_VARS"
 rm -f /tmp/se.in /tmp/se.out
 mkfifo /tmp/se.in /tmp/se.out

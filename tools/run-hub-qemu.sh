@@ -10,6 +10,9 @@
 #           drives the same two commands (persistence beat, no reinstall).
 set -u
 ROOT=/tmp/SemOS-main
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 IMG="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
 SYSIMG="$ROOT/out/sysroot.img"
 DISK="$ROOT/out/hub-semfs.img"
@@ -25,10 +28,10 @@ SHIM_LOG=/tmp/hub-shim.log
 
 echo "fresh mirror+journal disk (registry at LBA 16)"
 rm -f "$DISK"
-python3 "$ROOT/tools/make-registry-image.py" "$DISK" || exit 1
+"$SEMOS_BUILD" make-registry-image "$DISK" || exit 1
 
 rm -f "$SHIM_LOG"
-setsid nohup python3 "$ROOT/tools/hub-shim.py" > "$SHIM_LOG" 2>&1 &
+setsid nohup "$SEMOS_BUILD" hub-shim > "$SHIM_LOG" 2>&1 &
 SHIM=$!
 sleep 1
 

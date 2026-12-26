@@ -3,6 +3,9 @@
 # disk sysroot and the generated Ring-3 ELF allocates and exits successfully.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 IMG="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
 DISK="$ROOT/out/alloc-test-disk.img"
 QEMUR="$HOME/qemu-root/usr"
@@ -15,7 +18,7 @@ for f in "$IMG" "$ROOT/out/sysroot.img" "$OVMF_CODE"; do
   [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 rm -f "$DISK" /tmp/al-boot.log
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" || exit 1
 cp "$QEMUR/share/OVMF/OVMF_VARS_4M.fd" "$OVMF_VARS"
 rm -f /tmp/al.in /tmp/al.out
 mkfifo /tmp/al.in /tmp/al.out

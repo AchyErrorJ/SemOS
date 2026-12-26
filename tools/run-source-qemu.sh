@@ -10,6 +10,7 @@ QEMU="$QEMUR/bin/qemu-system-x86_64"
 OVMF_CODE="$QEMUR/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS=/tmp/OVMF_VARS_SOURCE.fd
 LOG=/tmp/source-boot.log
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
 CPU_ARGS=(-cpu max)
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then CPU_ARGS=(-enable-kvm -cpu host); fi
 
@@ -23,11 +24,12 @@ trap cleanup EXIT
 for file in "$IMG" "$ROOT/out/sysroot.img" "$OVMF_CODE"; do
   [ -f "$file" ] || { echo "missing $file"; exit 1; }
 done
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs"
 bash "$ROOT/tools/make-source-archive.sh" "$ARCHIVE" || exit 1
 HASH=$(sha256sum "$ARCHIVE" | cut -c1-16)
 rm -f "$DISK" "$LOG"
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" || exit 1
-python3 -m http.server 8000 --bind 127.0.0.1 --directory "$ROOT/out" >/tmp/source-http.log 2>&1 &
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" || exit 1
+"$SEMOS_BUILD" raw http-serve 8000 "$ROOT/out" "$(basename "$ARCHIVE")" >/tmp/source-http.log 2>&1 &
 HTTP_PID=$!
 sleep 1
 cp "$QEMUR/share/OVMF/OVMF_VARS_4M.fd" "$OVMF_VARS"

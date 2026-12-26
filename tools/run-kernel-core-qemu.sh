@@ -5,6 +5,9 @@
 # journaling is not suitable for multi-minute compiler output appends.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 IMG="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
 ELF="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64"
 ARCHIVE="$ROOT/out/semos-kernel-core-source.tar"
@@ -30,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [ "${SKIP_PLAN:-0}" != 1 ]; then
-  python3 "$ROOT/tools/make-kernel-core-plan.py" --skip-cargo || exit 1
+  "$SEMOS_BUILD" make-kernel-core-plan --skip-cargo || exit 1
 fi
 HASH=$(sha256sum "$ARCHIVE" | cut -c1-16)
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
@@ -47,9 +50,9 @@ done
 rm -rf "$REPO" "$ONBOX_DIR"
 mkdir -p "$ONBOX_DIR"
 rm -f "$LOG" /tmp/kernel-core-smoke-onbox.rmeta
-python3 "$ROOT/tools/git-mirror-server.py" --repo "$REPO" --bind 127.0.0.1 --port 9419 >/tmp/kernel-core-git-server.log 2>&1 &
+"$SEMOS_BUILD" git-mirror-server --repo "$REPO" --bind 127.0.0.1 --port 9419 >/tmp/kernel-core-git-server.log 2>&1 &
 SERVER=$!
-python3 -m http.server 8000 --bind 127.0.0.1 --directory "$ROOT/out" >/tmp/kernel-core-http.log 2>&1 &
+"$SEMOS_BUILD" raw http-serve 8000 "$ROOT/out" "$(basename "$ARCHIVE")" >/tmp/kernel-core-http.log 2>&1 &
 HTTP_PID=$!
 sleep 1
 cp "$QEMUR/share/OVMF/OVMF_VARS_4M.fd" "$OVMF_VARS"

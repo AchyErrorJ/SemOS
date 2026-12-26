@@ -2,6 +2,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs"
 GIT_HASH="$(git rev-parse --short HEAD)"
 GIT_DIRTY="$(git status --porcelain | wc -l)"
 if [ "$GIT_DIRTY" -ne 0 ]; then GIT_DIRTY="-dirty"; else GIT_DIRTY=""; fi
@@ -13,45 +16,12 @@ WORK=/tmp/semos-kernel-image-host-plan
 SYSROOT="$ROOT/user-programs/rustc-host/sysroot-test/target/x86_64-unknown-none/release/deps"
 OUT=/tmp/semos-kernel-image-host
 
-python3 tools/make-kernel-core-plan.py --skip-cargo --kernel-image
+"$SEMOS_BUILD" make-kernel-image-plan --skip-cargo
 rm -rf "$WORK"
 mkdir -p "$WORK/src"
 tar -xf out/semos-kernel-image-source.tar -C "$WORK/src"
-python3 - <<'PY' > /tmp/semos-host-kernel-image-plan.log 2>&1
-import os, shlex, subprocess
-from pathlib import Path
-root = Path('/tmp/semos-kernel-image-host-plan/src')
-sysroot = Path('user-programs/rustc-host/sysroot-test/target/x86_64-unknown-none/release/deps')
-def mapped(value):
-    if value.startswith('/src/'):
-        return str(root) + value[4:]
-    if value.startswith('/sysroot/'):
-        return str(sysroot) + value[8:]
-    return value.replace('=/src/', f'={root}/').replace('=/sysroot/', f'={sysroot}/')
-compiler = 'user-programs/rustc-host/target/x86_64-unknown-linux-gnu/release/rustc-host'
-extra = [
-    '--extern', f'core={sysroot}/libcore-53344cc650ffcdf9.rmeta',
-    '--extern', f'compiler_builtins={sysroot}/libcompiler_builtins-fb74582bf62b1baa.rmeta',
-    '--extern', f'alloc={sysroot}/liballoc-custom.rmeta',
-    '-L', f'dependency={sysroot}',
-]
-env = os.environ.copy()
-env['RUSTC_BOOTSTRAP'] = '1'
-for raw in Path('out/kernel-image.plan').read_text().splitlines():
-    args = shlex.split(raw)
-    if args[0] == 'echo':
-        print(raw, flush=True)
-        continue
-    if args[0] == 'env':
-        key, value = args[1].split('=', 1)
-        env[key] = mapped(value)
-        continue
-    if args[0] != 'semos-rustc':
-        raise RuntimeError(raw)
-    args = [mapped(arg) for arg in args[1:]]
-    subprocess.run([compiler, *extra, *args], env=env, check=True)
-print('HOST KERNEL IMAGE PLAN PASS')
-PY
+"$SEMOS_BUILD" raw run-plan out/kernel-image.plan \
+  "$WORK/src" image /tmp/semos-host-kernel-image-plan.log
 
 (cd tools/semos-kernel-link && cargo build --release)
 ROOT_RLIB="$WORK/src/deps/libsemantic_os_x86_64-selfdev.rlib"
@@ -64,9 +34,8 @@ RLIBS+=(
 RUNTIME_CANDIDATES=("$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-none/lib"/libcompiler_builtins-*.rlib)
 RLIBS+=("${RUNTIME_CANDIDATES[0]}")
 tools/semos-kernel-link/target/release/semos-kernel-link "$OUT" "$ROOT_RLIB" "${RLIBS[@]}"
-python3 tools/make-kernel-image-runtime.py \
-  --deps "$WORK/src/deps" \
-  --output "$ROOT/out/semos-kernel-image-runtime.tar"
+"$SEMOS_BUILD" make-kernel-image-runtime \
+  --deps="$WORK/src/deps" --output="$ROOT/out/semos-kernel-image-runtime.tar"
 (cd x86_64-runner && cargo run --release -- "$OUT")
 readelf -h "$OUT"
 sha256sum "$OUT" "$OUT.img"

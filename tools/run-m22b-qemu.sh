@@ -3,6 +3,9 @@
 # same chainstub-equipped A image; B/SAB exist only as ELFs on the media disk.
 set -u
 ROOT=/tmp/SemOS-main
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 OUTD="$ROOT/out"
 DISK="$OUTD/m22b-disk.img"
 IMGA="${M22B_IMAGE:-$OUTD/m22b-image-a.img}"
@@ -22,7 +25,7 @@ for f in "$IMGA" "$KB" "$KSAB" "$OUTD/sysroot.img"; do
   [ -f "$f" ] || { echo "missing $f — run tools/build-m22b-fixtures.sh"; exit 1; }
 done
 rm -f "$DISK"
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" "$KB" REBUILD-B || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" "$KB" REBUILD-B || exit 1
 
 boot() { # $1=logfile $2=success-regex
   local log="$1" regex="$2"
@@ -76,7 +79,7 @@ grep -aq 'DEMO 102a\] PASS' /tmp/m22b-boot2.log || fail "DEMO 102a missing" /tmp
 grep -aq 'build REBUILD-B' /tmp/m22b-boot2.log || fail "boot2 was not B" /tmp/m22b-boot2.log
 
 echo "===== host: replace drop zone with sabotage ELF ====="
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" "$KSAB" REBUILD-SAB || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" "$KSAB" REBUILD-SAB || exit 1
 
 echo "===== boot 3: promoted B stages sabotage A ====="
 boot /tmp/m22b-boot3.log 'boot-next armed' || fail "boot3 FAIL" /tmp/m22b-boot3.log
@@ -93,38 +96,16 @@ grep -aq 'build REBUILD-B' /tmp/m22b-boot5.log || fail "boot5 did not return to 
 echo "[DEMO 102b] PASS: physical auto-revert, no harness image selection"
 
 echo "===== host: unknown record version on both copies ====="
-python3 - "$DISK" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-before = bytearray()
-with p.open('r+b') as f:
-    for lba in (8190, 8191):
-        f.seek(lba * 512)
-        sector = bytearray(f.read(512))
-        sector[4:8] = (3).to_bytes(4, 'little')
-        before.extend(sector)
-        f.seek(lba * 512)
-        f.write(sector)
-pathlib.Path('/tmp/m22b-unknown-records.bin').write_bytes(before)
-PY
+"$SEMOS_BUILD" raw poke "$DISK" --xor=0000000300000000 $((8190*512+4))
+"$SEMOS_BUILD" raw poke "$DISK" --xor=0000000300000000 $((8191*512+4))
+"$SEMOS_BUILD" raw extract-sector "$DISK" 8190 1024 /tmp/m22b-unknown-records.bin
 
 echo "===== boot 6: unknown version -> ESP A, record untouched ====="
 boot /tmp/m22b-boot6.log 'exiting boot services' || fail "boot6 FAIL" /tmp/m22b-boot6.log
 grep -aq 'no unique SRBL media; ESP fallback' /tmp/m22b-boot6.log \
   || fail "boot6 did not choose ESP fallback" /tmp/m22b-boot6.log
-python3 - "$DISK" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-before = pathlib.Path('/tmp/m22b-unknown-records.bin').read_bytes()
-with p.open('rb') as f:
-    after = bytearray()
-    for lba in (8190, 8191):
-        f.seek(lba * 512)
-        after.extend(f.read(512))
-if after != before:
-    raise SystemExit('unknown-version records were modified')
-print('unknown-version records untouched')
-PY
+[ "$("$SEMOS_BUILD" raw compare-sectors "$DISK" 8190,8191 /tmp/m22b-unknown-records.bin)" = 'sectors verified' ] \
+  && echo 'unknown-version records untouched'
 [ "$?" -eq 0 ] || { echo "boot6 record read-only check FAIL"; exit 1; }
 
 echo

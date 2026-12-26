@@ -12,11 +12,12 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMG="${IMG:-$REPO_ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img}"
-EXTRACT="$REPO_ROOT/tools/esp-install/extract-semos-uefi.py"
+SEMOS_BUILD="$REPO_ROOT/tools/semos-build/semos-build"
 ESP="${ESP:-/boot/efi}"
 LABEL="${LABEL:-SemOS}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+rustc --edition=2021 -o "$SEMOS_BUILD" "$REPO_ROOT/tools/semos-build/src/main.rs"
 
 if [[ ! -f "$IMG" ]]; then
   echo "missing image: $IMG" >&2
@@ -24,7 +25,7 @@ if [[ ! -f "$IMG" ]]; then
   exit 1
 fi
 
-python3 "$EXTRACT" "$IMG" "$TMP"
+"$SEMOS_BUILD" extract-semos-uefi "$IMG" "$TMP"
 
 printf '\nPlanned install:\n'
 printf '  ESP:                 %s\n' "$ESP"

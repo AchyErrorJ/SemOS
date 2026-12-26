@@ -21,13 +21,15 @@ OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS=/tmp/OVMF_VARS_USBJOURNAL.fd
 STICK=/tmp/usbjournal-stick.img
 FATSTICK=/tmp/usbjournal-fat.img
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
 
 [ -f "$IMG" ] || { echo "missing $IMG — build + wrap first:"; echo "  (cd kernel-x86_64 && cargo build --release) && (cd x86_64-runner && cargo run --release)"; exit 1; }
 [ -f "$SYSIMG" ] || { echo "missing $SYSIMG"; exit 1; }
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs"
 
 echo "SemOS-media stick"
 rm -f "$STICK"
-python3 "$ROOT/tools/make-registry-image.py" "$STICK" || exit 1
+"$SEMOS_BUILD" make-registry-image "$STICK" || exit 1
 echo "non-SemOS (zeroed) stick"
 rm -f "$FATSTICK"
 dd if=/dev/zero of="$FATSTICK" bs=1M count=32 status=none

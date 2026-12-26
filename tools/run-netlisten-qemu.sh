@@ -5,6 +5,9 @@
 #   UDP  127.0.0.1:9001 → guest :9001 (echo)
 set -u
 ROOT=/tmp/SemOS-main
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 IMG="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
 SYSIMG="$ROOT/out/sysroot.img"
 QEMUR="$HOME/qemu-root/usr"
@@ -33,7 +36,7 @@ QPID=$!
 
 # Let the guest come up (feeder spawns at ~8s), then drive the host tests.
 sleep 25
-setsid nohup python3 "$ROOT/tools/netlisten-host.py" > /tmp/netlisten-host.log 2>&1 &
+setsid nohup "$SEMOS_BUILD" netlisten-host > /tmp/netlisten-host.log 2>&1 &
 HPID=$!
 
 for i in $(seq 1 90); do

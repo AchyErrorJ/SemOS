@@ -9,6 +9,7 @@ OVMF_VARS=/tmp/OVMF_VARS_AGENTFETCH.fd
 LOG=/tmp/agentfetch.log
 TASKDIR=/tmp/semos-agentfetch-task
 HTTP_PID=
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
 
 cleanup() {
   [ -n "${QPID:-}" ] && kill "$QPID" 2>/dev/null
@@ -21,7 +22,8 @@ trap cleanup EXIT
 [ -f "$SYSIMG" ] || { echo "missing $SYSIMG"; exit 1; }
 mkdir -p "$TASKDIR"
 printf 'smoke\n' > "$TASKDIR/task.txt"
-python3 -m http.server 8000 --bind 127.0.0.1 --directory "$TASKDIR" >/tmp/agentfetch-http.log 2>&1 &
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs"
+"$SEMOS_BUILD" raw http-serve 8000 "$TASKDIR" task.txt >/tmp/agentfetch-http.log 2>&1 &
 HTTP_PID=$!
 sleep 1
 

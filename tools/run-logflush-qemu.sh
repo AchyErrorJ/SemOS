@@ -4,6 +4,9 @@
 # at the sem-sh prompt, then read LOG.TXT back from the image on the host.
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 IMG="$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img"
 SYSIMG="$ROOT/out/sysroot.img"
 SUP="${SUP:-/tmp/sup.img}"
@@ -47,16 +50,7 @@ fi
 echo "sem-sh prompt seen — sending 'log flush' via monitor sendkey"
 # The shell reads the (emulated PS/2) keyboard, not serial — QEMU's
 # HMP sendkey injects keystrokes the same way on-metal typing does.
-python3 - <<'EOF'
-import socket, time
-for name in ["l","o","g","spc","f","l","u","s","h","ret"]:
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect("/tmp/lf-mon.sock")
-    s.recv(4096)
-    s.sendall(f"sendkey {name}\n".encode())
-    time.sleep(0.15)
-    s.close()
-EOF
+"$SEMOS_BUILD" raw qemu-sendkeys /tmp/lf-mon.sock l o g spc f l u s h ret
 
 seen=1
 for i in $(seq 1 90); do
@@ -73,19 +67,6 @@ echo "--- guest output ---"
 grep -a 'log-flush\|log:\|SemFS journal' "$LOG" | head -10
 echo
 echo "--- LOG.TXT header on disk (host readback) ---"
-python3 - "$SUP" <<'EOF'
-import struct, sys
-f=open(sys.argv[1],'rb')
-f.seek(13); spc,=f.read(1)
-f.seek(14); reserved,=struct.unpack('<H',f.read(2))
-f.seek(16); nfats,=f.read(1)
-f.seek(36); fat_size,=struct.unpack('<I',f.read(4))
-data_start=reserved+nfats*fat_size
-# LOG.TXT is cluster 3
-f.seek((data_start+(3-2)*spc)*512)
-hdr=f.read(512)
-print('header:', hdr[:80])
-print('record1:', f.read(160))
-EOF
+"$SEMOS_BUILD" raw fat-read-log "$SUP"
 echo
 grep -aq 'log: flushed' "$LOG" && echo "VERDICT: PASS" || echo "VERDICT: FAIL"

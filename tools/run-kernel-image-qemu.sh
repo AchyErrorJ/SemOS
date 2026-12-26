@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 
 mkdir -p "$ROOT/out"
 exec 9>"$ROOT/out/kernel-image-qemu.lock"
@@ -41,7 +44,7 @@ fi
 if [ "${FRESH:-0}" = 1 ]; then
   rm -rf "$REPO"
 fi
-python3 "$ROOT/tools/make-kernel-image-resume.py" \
+"$SEMOS_BUILD" make-kernel-image-resume \
   --plan "$PLAN" --mirror "$REPO" --generated /tmp/semos-kernel-image-host-plan/src/out \
   --output "$CHECKPOINT" || exit 1
 SOURCE_HASH=$(sha256sum "$SOURCE" | cut -c1-16)
@@ -69,9 +72,9 @@ rm -rf "$ONBOX_DIR"
 mkdir -p "$ONBOX_DIR"
 if [ -f "$LOG" ]; then cp "$LOG" "$LOG.previous"; fi
 : > "$LOG"
-python3 "$ROOT/tools/git-mirror-server.py" --repo "$REPO" --bind 127.0.0.1 --port 9419 >/tmp/kernel-image-git-server.log 2>&1 &
+"$SEMOS_BUILD" git-mirror-server --repo "$REPO" --bind 127.0.0.1 --port 9419 >/tmp/kernel-image-git-server.log 2>&1 &
 SERVER=$!
-python3 -m http.server 8000 --bind 127.0.0.1 --directory "$ROOT/out" >/tmp/kernel-image-http.log 2>&1 &
+"$SEMOS_BUILD" raw http-serve 8000 "$ROOT/out" "$(basename "$SOURCE")" >/tmp/kernel-image-http.log 2>&1 &
 HTTP_PID=$!
 sleep 1
 cp "$QEMUR/share/OVMF/OVMF_VARS_4M.fd" "$OVMF_VARS"

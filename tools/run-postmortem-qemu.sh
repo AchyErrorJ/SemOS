@@ -3,6 +3,9 @@
 # the chainstub automatically returns to A, which reads PANICLOG at tier 0.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 OUTD="$ROOT/out"
 DISK="$OUTD/postmortem-disk.img"
 IMGA="$OUTD/postmortem-image-a.img"
@@ -20,23 +23,9 @@ for f in "$IMGA" "$KB" "$OUTD/sysroot.img" "$OVMF_CODE"; do
   [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 rm -f "$DISK" "$NETLOG"
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" "$KB" POSTMORTEM-B || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" "$KB" POSTMORTEM-B || exit 1
 
-python3 - "$NETLOG" <<'PY' &
-import socket, sys, time
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("0.0.0.0", 9000))
-s.settimeout(1)
-end = time.time() + 900
-with open(sys.argv[1], "wb", buffering=0) as out:
-    while time.time() < end:
-        try:
-            data, _ = s.recvfrom(65535)
-        except TimeoutError:
-            continue
-        out.write(data)
-PY
+"$SEMOS_BUILD" raw udp-log 9000 "$NETLOG" 900 &
 receiver=$!
 cleanup() {
   kill "$receiver" 2>/dev/null || true
@@ -105,16 +94,7 @@ grep -aq 'continuous stream' "$NETLOG" || fail "continuous netlog startup missin
 grep -aq 'deliberate trial panic follows' "$NETLOG" || fail "live trial output missing from UDP receiver" /tmp/pm-boot2.log
 grep -aq 'SEMOS_DELIBERATE_TRIAL_PANIC' "$NETLOG" || fail "panic-time UDP flush missing" /tmp/pm-boot2.log
 
-python3 - "$DISK" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-with p.open("rb") as f:
-    f.seek(-130 * 512, 2)
-    header = f.read(512)
-assert header[:8] == b"PANICLOG", header[:16]
-assert b"SEMOS_DELIBERATE_TRIAL_PANIC" in header, header[28:412]
-print("host PANICLOG header and reason verified")
-PY
+"$SEMOS_BUILD" raw check-paniclog "$DISK"
 
 grep -ah 'boot-next armed\|TRIAL boot\|SEMOS_DELIBERATE\|panic-dump\|REVERTED\|PANICLOG version\|fallback issued' /tmp/pm-boot*.log | tail -30
 echo "VERDICT: PASS"

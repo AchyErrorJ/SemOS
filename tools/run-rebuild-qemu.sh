@@ -24,12 +24,14 @@ SAB=/tmp/rebuild-sabotage.img
 QEMUR="$HOME/qemu-root/usr"
 export LD_LIBRARY_PATH="$QEMUR/lib/x86_64-linux-gnu:$HOME/qemu-root/lib/x86_64-linux-gnu"
 QEMU="$QEMUR/bin/qemu-system-x86_64"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
 OVMF_CODE="$HOME/qemu-root/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS=/tmp/OVMF_VARS_REBUILD.fd
 CPU_ARGS=(-cpu max)
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
   CPU_ARGS=(-enable-kvm -cpu host)
 fi
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs"
 
 for f in "$IMGA" "$IMGB" "$IMGSAB" "$OUTD/sysroot.img"; do
   [ -f "$f" ] || { echo "missing $f"; exit 1; }
@@ -39,7 +41,7 @@ done
 # make-rebuild-disk.py only creates the disk if absent, so a stale record
 # would make boot 1 see REVERTED and the feeder stage nothing.
 rm -f "$DISK"
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" "$IMGB" REBUILD-B || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" "$IMGB" REBUILD-B || exit 1
 
 boot() { # $1=boot-image $2=logfile $3=success-regex
   cp "$HOME/qemu-root/usr/share/OVMF/OVMF_VARS_4M.fd" "$OVMF_VARS"
@@ -77,15 +79,7 @@ boot() { # $1=boot-image $2=logfile $3=success-regex
 }
 
 extract_slot() { # $1=slot-base-lba $2=out-file $3=byte-len
-  python3 - "$DISK" "$1" "$2" "$3" <<'PYEOF'
-import sys
-disk, lba, out, n = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-with open(disk, "rb") as f:
-    f.seek(lba * 512)
-    data = f.read(n)
-open(out, "wb").write(data)
-print("extracted %d bytes from LBA %d -> %s" % (len(data), lba, out))
-PYEOF
+  "$SEMOS_BUILD" raw extract-sector "$DISK" "$1" "$3" "$2"
 }
 
 echo "===== boot 1 (A): stage candidate -> slot B ====="
@@ -93,13 +87,8 @@ boot "$IMGA" /tmp/rb-boot1.log 'rebuild: staged slot' \
   && echo "boot1 OK" || { echo "boot1 FAIL"; grep -a rebuild /tmp/rb-boot1.log | tail; exit 1; }
 
 echo "===== host: corrupt one byte in slot B ====="
-python3 - "$DISK" <<'PYEOF'
-import sys
-off = 524288 * 512 + 1024 * 1024
-with open(sys.argv[1], "r+b") as f:
-    f.seek(off); b = f.read(1); f.seek(off); f.write(bytes([b[0] ^ 0xFF]))
-print("flipped a byte at slot-B +1MiB")
-PYEOF
+"$SEMOS_BUILD" raw poke "$DISK" --xor=ff $((524288*512+1024*1024))
+echo "flipped a byte at slot-B +1MiB"
 
 echo "===== boot 2 (A): DEMO 96 refuse, re-stage, arm trial ====="
 boot "$IMGA" /tmp/rb-boot2.log 'boot-next armed' \
@@ -114,7 +103,7 @@ boot "$CAND" /tmp/rb-boot3.log 'DEMO 94\] PASS' \
   && echo "boot3 OK" || { echo "boot3 FAIL"; grep -a 'rebuild\|DEMO' /tmp/rb-boot3.log | tail; exit 1; }
 
 echo "===== host: drop zone <- sabotage image ====="
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" "$IMGSAB" REBUILD-SAB || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" "$IMGSAB" REBUILD-SAB || exit 1
 
 echo "===== boot 4 (B promoted): stage sabotage -> slot A, arm trial ====="
 boot "$CAND" /tmp/rb-boot4.log 'boot-next armed' \

@@ -2,10 +2,12 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
 ISO=${ISO:-/home/jeremieroy/Downloads/debian-13.8.0-amd64-netinst.iso}
 WORK=${WORK:-/tmp/semos-debian-iso}
 OUTPUT=${OUTPUT:-$ROOT/out/semos-debian-13.8.0-dual-kernel.iso}
 SEMOS_IMAGE=${SEMOS_IMAGE:-$ROOT/kernel-x86_64/target/x86_64-unknown-none/release/semantic-os-x86_64.img}
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs"
 
 if [[ -z "${MBR_TEMPLATE:-}" ]]; then
   for candidate in \
@@ -43,7 +45,7 @@ if [[ ! -d "$WORK/custom" ]]; then
 fi
 chmod -R u+w "$WORK/custom"
 
-python3 "$ROOT/tools/esp-install/extract-semos-uefi.py" \
+"$SEMOS_BUILD" extract-semos-uefi \
   "$SEMOS_IMAGE" "$WORK/custom/semos"
 
 if ! grep -q "menuentry 'SemOS core'" "$WORK/custom/boot/grub/grub.cfg"; then

@@ -3,6 +3,9 @@
 # continuous UDP logging, and the persistent trial-health snapshot.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SEMOS_BUILD="$ROOT/tools/semos-build/semos-build"
+mkdir -p "$(dirname "$SEMOS_BUILD")"
+rustc --edition=2021 -o "$SEMOS_BUILD" "$ROOT/tools/semos-build/src/main.rs" || exit 1
 OUTD="$ROOT/out"
 DISK="$OUTD/production-health-disk.img"
 IMGA="$OUTD/production-health-image-a.img"
@@ -20,23 +23,9 @@ for f in "$IMGA" "$KB" "$OUTD/sysroot.img" "$OVMF_CODE"; do
   [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 rm -f "$DISK" "$NETLOG"
-python3 "$ROOT/tools/make-rebuild-disk.py" "$DISK" "$KB" PRODUCTION-B || exit 1
+"$SEMOS_BUILD" make-rebuild-disk "$DISK" "$KB" PRODUCTION-B || exit 1
 
-python3 - "$NETLOG" <<'PY' &
-import socket, sys, time
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("0.0.0.0", 9000))
-s.settimeout(1)
-end = time.time() + 600
-with open(sys.argv[1], "wb", buffering=0) as out:
-    while time.time() < end:
-        try:
-            data, _ = s.recvfrom(65535)
-        except TimeoutError:
-            continue
-        out.write(data)
-PY
+"$SEMOS_BUILD" raw udp-log 9000 "$NETLOG" 600 &
 receiver=$!
 cleanup() {
   kill "$receiver" 2>/dev/null || true
