@@ -43,3 +43,9 @@ Thumbs.db
 .anthropic-key
 .kimi-key*
 kimi-debug-session_*.zip
+
+# Generated host tools and local build artifacts
+/debian-13.8.0-amd64-netinst.iso
+/tools/semos-build/semos-build
+/tools/semos-build/Cargo.lock
+/user-programs/semos-rustc/out
