@@ -49,12 +49,16 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "commit" if args.len() >= 4 => {
+            let (push_after, first) = if args[3] == "--no-push" { (false, 4) } else { (true, 3) };
+            if first >= args.len() {
+                return Err("commit message must be nonempty".into());
+            }
             let mut message = String::new();
-            for (index, word) in args[3..].iter().enumerate() {
+            for (index, word) in args[first..].iter().enumerate() {
                 if index != 0 { message.push(' '); }
                 message.push_str(word);
             }
-            commit(&args[2], &message)
+            commit(&args[2], &message, push_after)
         }
         "log" if args.len() == 3 => log(&args[2]),
         "remote" if args.len() == 4 => write(&remote_path(&args[2]), args[3].as_bytes()),
@@ -73,7 +77,7 @@ fn usage() {
     println!("  sem-git clone REPO HOST:PORT");
     println!("  sem-git hash-object REPO FILE");
     println!("  sem-git write-tree REPO");
-    println!("  sem-git commit REPO MESSAGE");
+    println!("  sem-git commit REPO [--no-push] MESSAGE");
     println!("  sem-git log REPO");
     println!("  sem-git remote REPO HOST:PORT");
     println!("  sem-git push REPO");
@@ -274,7 +278,7 @@ fn append_outgoing(repo: &str, id: &ObjectId) -> Result<(), String> {
     write(&path, &queue)
 }
 
-fn commit(repo: &str, message: &str) -> Result<(), String> {
+fn commit(repo: &str, message: &str, push_after: bool) -> Result<(), String> {
     if message.is_empty() || message.contains('\0') {
         return Err("commit message must be nonempty and contain no NUL".into());
     }
@@ -285,7 +289,7 @@ fn commit(repo: &str, message: &str) -> Result<(), String> {
     write(&ref_path(repo), format!("{}\n", hex(&id)).as_bytes())?;
     append_outgoing(repo, &id)?;
     println!("{} {}", hex(&id), message);
-    if fs::stat(&remote_path(repo)).is_some() {
+    if push_after && fs::stat(&remote_path(repo)).is_some() {
         if let Err(error) = push(repo) {
             println!("push deferred: {}", error);
         }

@@ -135,7 +135,7 @@ fn make_kernel_plan(arguments: &[String], image_mode: bool) -> std::io::Result<(
         repo.join("kernel-core")
     };
     if !skip_cargo {
-        plan::build_plan_log(&work, &log, &project)?;
+        plan::build_plan_log(&work, &log, &project, image_mode)?;
     }
 
     let invocations = plan::parse_invocations(&log, &project)?;

@@ -86,9 +86,9 @@ def main():
         plan.append(f"cp /src/deps/{stem}.rlib /checkpoint/{stem}.rlib")
         if remaining % 5 == 0:
             committed += 1
-            plan.append(f"sem-git commit /checkpoint checkpoint {committed}")
+            plan.append(f"sem-git commit /checkpoint --no-push checkpoint {committed}")
     if remaining % 5 != 0:
-        plan.append("sem-git commit /checkpoint checkpoint final")
+        plan.append("sem-git commit /checkpoint --no-push checkpoint final")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(args.output, "w", format=tarfile.USTAR_FORMAT) as tar:

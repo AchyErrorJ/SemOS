@@ -12,6 +12,7 @@ pub fn run(arguments: &[String]) -> io::Result<()> {
     let mirror = PathBuf::from(value(arguments, "--mirror")?);
     let generated = PathBuf::from(value(arguments, "--generated")?);
     let output = PathBuf::from(value(arguments, "--output")?);
+    let reuse_root = arguments.iter().any(|argument| argument == "--reuse-root");
 
     let mut artifacts = BTreeMap::new();
     if mirror.is_dir()
@@ -62,7 +63,12 @@ pub fn run(arguments: &[String]) -> io::Result<()> {
                 commands.push(raw.to_owned());
                 continue;
             };
-            if artifacts.contains_key(&format!("{stem}.rlib")) {
+            let reusable = !matches!(
+                stem.as_str(),
+                "libkernel_core-selfdev" | "libsemantic_os_x86_64-selfdev"
+            );
+            if (reuse_root || reusable) && artifacts.contains_key(&format!("{stem}.rlib"))
+            {
                 checkpoint_replays.push(stem);
                 continue;
             }
@@ -84,14 +90,16 @@ pub fn run(arguments: &[String]) -> io::Result<()> {
         }
         remaining += 1;
         let stem = artifact_name(&raw).unwrap_or_default();
-        plan.push(format!("cp /src/deps/{stem}.rlib /checkpoint/{stem}.rlib"));
+        if stem != "libsemantic_os_x86_64-selfdev" {
+            plan.push(format!("cp /src/deps/{stem}.rlib /checkpoint/{stem}.rlib"));
+        }
         if remaining % 5 == 0 {
             committed += 1;
-            plan.push(format!("sem-git commit /checkpoint checkpoint {committed}"));
+            plan.push(format!("sem-git commit /checkpoint --no-push checkpoint {committed}"));
         }
     }
     if remaining % 5 != 0 {
-        plan.push(String::from("sem-git commit /checkpoint checkpoint final"));
+        plan.push(String::from("sem-git commit /checkpoint --no-push checkpoint final"));
     }
 
     if let Some(parent) = output.parent() {
@@ -103,7 +111,7 @@ pub fn run(arguments: &[String]) -> io::Result<()> {
     let entries: Vec<(String, Vec<u8>)> = once_plan_entries(&plan)
         .into_iter()
         .chain(generated_entries(&generated)?)
-        .chain(artifact_entries(&artifacts))
+        .chain(artifact_entries(&artifacts, reuse_root))
         .collect();
     for (name, data) in entries {
         if name.starts_with("out/") {
@@ -156,9 +164,10 @@ fn generated_entries(root: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     Ok(entries)
 }
 
-fn artifact_entries(artifacts: &BTreeMap<String, Vec<u8>>) -> Vec<(String, Vec<u8>)> {
+fn artifact_entries(artifacts: &BTreeMap<String, Vec<u8>>, reuse_root: bool) -> Vec<(String, Vec<u8>)> {
     artifacts
         .iter()
+        .filter(|(name, _)| reuse_root || name.as_str() != "libsemantic_os_x86_64-selfdev.rlib")
         .map(|(name, data)| (format!("checkpoint-import/{name}"), data.clone()))
         .collect()
 }

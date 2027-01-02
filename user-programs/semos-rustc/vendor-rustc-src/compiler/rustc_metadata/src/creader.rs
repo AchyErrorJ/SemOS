@@ -632,19 +632,13 @@ impl CStore {
             &crate_paths
         };
 
-        let cnum_map = self.resolve_crate_deps(
-            tcx,
-            dep_root_for_errors,
-            &crate_root,
-            &metadata,
-            cnum,
-            dep_kind,
-            private_dep,
-        ).inspect_err(|_| {
-            self.metas[cnum] = None;
-            let stable_id = crate_root.stable_crate_id();
-            tcx.untracked().stable_crate_ids.write().remove(&stable_id);
-        })?;
+        let deps = if crate_root.is_proc_macro_crate() {
+            Vec::new()
+        } else {
+            crate_root.decode_crate_deps(&metadata).collect()
+        };
+        let crate_name = crate_root.name();
+        let stable_crate_id = crate_root.stable_crate_id();
 
         let raw_proc_macros = if crate_root.is_proc_macro_crate() {
             let temp_root;
@@ -690,7 +684,10 @@ impl CStore {
             cnum,
             dep_kind,
             private_dep,
-        )?;
+        ).inspect_err(|_| {
+            self.metas[cnum] = None;
+            tcx.untracked().stable_crate_ids.write().remove(&stable_crate_id);
+        })?;
         self.get_crate_data_mut(cnum).set_cnum_map(cnum_map);
 
         Ok(cnum)

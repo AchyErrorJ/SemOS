@@ -40,18 +40,23 @@ pub struct PlanOptions {
     pub root: String,
 }
 
-pub fn build_plan_log(work: &Path, log: &Path, project: &Path) -> io::Result<()> {
+pub fn build_plan_log(work: &Path, log: &Path, project: &Path, image_mode: bool) -> io::Result<()> {
     if work.exists() {
         fs::remove_dir_all(work)?;
     }
     let file = File::create(log)?;
-    let status = Command::new("cargo")
+    let mut command = Command::new("cargo");
+    command
         .arg("-Zbuild-std=core,alloc,compiler_builtins")
         .arg("build")
         .arg("--release")
         .arg("--target")
         .arg("x86_64-unknown-none")
-        .arg("-vv")
+        .arg("-vv");
+    if image_mode {
+        command.arg("--features").arg("autocompile");
+    }
+    let status = command
         .current_dir(project)
         .stdout(file.try_clone()?)
         .stderr(file)
@@ -207,7 +212,15 @@ pub fn generate_plan(invocations: &[Invocation], options: &PlanOptions) -> (Stri
             invocations.len(),
             invocation.crate_name
         ));
-        for (key, value) in &invocation.env {
+        let mut environment = invocation.env.clone();
+        if options.image_mode && invocation.crate_name == "semantic_os_x86_64" {
+            for key in ["SEMOS_BUILD_TAG", "SEMOS_BUILD_DATE", "SEMOS_RUSTC_VERSION", "SEMOS_NETLOG_TARGET"] {
+                if let Ok(value) = std::env::var(key) {
+                    environment.insert(key.to_string(), value);
+                }
+            }
+        }
+        for (key, value) in &environment {
             let mapped_value = match key.as_str() {
                 "OUT_DIR" => map_out(invocation, options),
                 "CARGO_MANIFEST_DIR" => map_package(invocation, options),
@@ -331,6 +344,13 @@ pub fn rustc_command(invocation: &Invocation, options: &PlanOptions) -> String {
                 output.push(String::from("extra-filename=-selfdev"));
             } else if options.image_mode && argument == "-C" && value == "lto" {
                 continue;
+            } else if options.image_mode
+                && invocation.crate_name == "semantic_os_x86_64"
+                && argument == "-C"
+                && value.starts_with("debuginfo=")
+            {
+                output.push(argument.clone());
+                output.push(String::from("debuginfo=0"));
             } else if argument == "-C"
                 && (value.starts_with("opt-level=") || value == "linker-plugin-lto")
             {
@@ -453,7 +473,7 @@ pub fn make_runtime_archive(deps: &Path, output: &Path, repo: &Path) -> io::Resu
     }
     let file = File::create(output)?;
     let mut archive = Writer::new(BufWriter::new(file));
-    archive.append(Header::file("runtime-import/kernel-image-link.plan", plan.len() as u64, 0o644), &plan)?;
+    archive.append(Header::file("kernel-image-link.plan", plan.len() as u64, 0o644), &plan)?;
     for (name, data) in &assembly_files {
         archive.append(Header::file(name, data.len() as u64, 0o644), data)?;
     }

@@ -613,7 +613,7 @@ fn extract_source(mut stream: SourceStream) -> Result<(usize, [u8; 32], usize), 
             name = format!("{}/{}", prefix, name);
         }
         if kind == 0 || kind == b'0' {
-            if size > 192 * 1024 * 1024 {
+            if size > 256 * 1024 * 1024 {
                 return Err(format!("source file exceeds the SemFS limit: {}", name));
             }
             let path = source_path(&name)?;
@@ -1089,6 +1089,10 @@ fn dispatch_argv(argv: &[String]) -> i32 {
                 println!("sem-sh: cp: usage: cp SOURCE DEST");
                 return 2;
             }
+            if argv[1] == argv[2] {
+                return 0;
+            }
+            let _ = fs::remove_file(&argv[2]);
             match fs::read(&argv[1]).and_then(|bytes| fs::write(&argv[2], &bytes)) {
                 Ok(()) => 0,
                 Err(_) => {

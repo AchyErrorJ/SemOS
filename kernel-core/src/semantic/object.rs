@@ -18,10 +18,10 @@ pub const MAX_LINKS: usize = 16;
 
 /// Maximum content size — the per-file ceiling (FIXED, not "all free frames":
 /// a single file must never be able to drain memory and starve everything
-/// else). Native compilation needs room for the unoptimized kernel-core rlib
-/// (about 130 MiB). Content remains one contiguous heap-`Allocated` blob;
+/// else). Native compilation needs room for the unoptimized autocompile kernel
+/// rlib (about 198 MiB). Content remains one contiguous heap-`Allocated` blob;
 /// frame-backed content can reduce this heap cost later.
-pub const MAX_CONTENT_SIZE: usize = 192 * 1024 * 1024;
+pub const MAX_CONTENT_SIZE: usize = 256 * 1024 * 1024;
 
 /// Object content type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

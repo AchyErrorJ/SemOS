@@ -1880,7 +1880,7 @@ fn kernel_image_test_task() {
     push("cp /tmp/semantic-os-x86_64-onbox /checkpoint/semantic-os-x86_64-onbox\n");
     let _ = dispatch(SYS_SLEEP, 5 * 62, 0, 0, 0);
     push("sem-git commit /checkpoint export onbox kernel image && echo ok > /tmp/kernel-image-git.ok || echo KERNEL_IMAGE_GIT_FAIL\n");
-    if !wait_for("/tmp/kernel-image-git.ok", 1200) {
+    if !wait_for("/tmp/kernel-image-git.ok", 4 * 60 * 60) {
         println!("KERNEL_IMAGE_GIT_FAIL");
         park();
     }

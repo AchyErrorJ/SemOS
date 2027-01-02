@@ -35,6 +35,7 @@ def build_plan_log(skip_cargo):
                 "--target",
                 "x86_64-unknown-none",
                 "-vv",
+                *(["--features", "autocompile"] if IMAGE_MODE else []),
             ],
             cwd=KERNEL_X86 if IMAGE_MODE else KERNEL_CORE,
             env=env,
@@ -184,6 +185,8 @@ def rustc_command(inv, root):
                 command.extend([arg, "extra-filename=-selfdev"])
             elif IMAGE_MODE and arg == "-C" and value == "lto":
                 continue
+            elif IMAGE_MODE and inv["crate"] == "semantic_os_x86_64" and arg == "-C" and value.startswith("debuginfo="):
+                command.extend([arg, "debuginfo=0"])
             elif arg == "-C" and (value.startswith("opt-level=") or value == "linker-plugin-lto"):
                 if value.startswith("opt-level="):
                     command.extend([arg, "opt-level=0"])
@@ -235,6 +238,10 @@ def env_commands(inv, root):
         elif key == "CARGO_MANIFEST_PATH":
             value = f"{mapped_package(inv, root)}/Cargo.toml"
         commands.append(shlex.join(["env", f"{key}={value}"]))
+    if IMAGE_MODE and inv["crate"] == "semantic_os_x86_64":
+        for key in ("SEMOS_BUILD_TAG", "SEMOS_BUILD_DATE", "SEMOS_RUSTC_VERSION", "SEMOS_NETLOG_TARGET"):
+            if key in os.environ:
+                commands.append(shlex.join(["env", f"{key}={os.environ[key]}"]))
     return commands
 
 

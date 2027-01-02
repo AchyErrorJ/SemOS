@@ -331,11 +331,12 @@ fn http_session(mut stream: TcpStream, directory: PathBuf, path: &str) -> io::Re
         respond_http(&mut stream, 405, b"Method not allowed")?;
         return Ok(());
     }
-    let path = path.split('?').next().unwrap_or_default().trim();
-    let served_path = if path == "/" {
-        directory.join("index.html")
+    let request_path = request.split_whitespace().nth(1).unwrap_or("/");
+    let request_path = request_path.split('?').next().unwrap_or_default().trim();
+    let served_path = if request_path == "/" {
+        directory.join(path)
     } else {
-        directory.join(path.trim_start_matches('/'))
+        directory.join(request_path.trim_start_matches('/'))
     };
     match std::fs::read(served_path) {
         Ok(data) => respond_http(&mut stream, 200, &data),
@@ -393,13 +394,13 @@ fn run_plan(arguments: &[String]) -> io::Result<()> {
         command
             .env("RUSTC_BOOTSTRAP", "1")
             .arg("--extern")
-            .arg(sysroot.join("libcore-53344cc650ffcdf9.rmeta"))
+            .arg(format!("core={}", sysroot.join("libcore-53344cc650ffcdf9.rmeta").display()))
             .arg("--extern")
-            .arg(sysroot.join("libcompiler_builtins-fb74582bf62b1baa.rmeta"))
+            .arg(format!("compiler_builtins={}", sysroot.join("libcompiler_builtins-fb74582bf62b1baa.rmeta").display()))
             .arg("--extern")
-            .arg(sysroot.join("liballoc-custom.rmeta"))
+            .arg(format!("alloc={}", sysroot.join("liballoc-custom.rmeta").display()))
             .arg("-L")
-            .arg(sysroot)
+            .arg(format!("dependency={}", sysroot.display()))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for entry in &environment_variables {

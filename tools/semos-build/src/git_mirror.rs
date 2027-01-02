@@ -99,7 +99,11 @@ fn object_header(raw: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
 
 fn store_object(repository: &Path, oid: &str, compressed: &[u8]) -> std::io::Result<()> {
     validate_object(oid, compressed)?;
-    atomic_write(&object_path(repository, oid), compressed, 0o444)
+    let path = object_path(repository, oid);
+    if path.exists() {
+        return Ok(());
+    }
+    atomic_write(&path, compressed, 0o444)
 }
 
 fn object_path(repository: &Path, oid: &str) -> PathBuf { repository.join("objects").join(&oid[..2]).join(&oid[2..]) }
@@ -129,7 +133,7 @@ fn update_ref(repository: &Path, name: &str, oid: &str) -> std::io::Result<()> {
     let Some((kind, _, _)) = object_header(&raw) else { return Err(std::io::Error::new(ErrorKind::InvalidData, "invalid Git object header")); };
     if kind != b"commit" { return Err(std::io::Error::new(ErrorKind::Other, "ref target is not a commit")); }
     git(Some(repository), ["fsck", "--no-dangling"])?;
-    let target = repository.join(name);
+    let target = repository.join(name.trim_start_matches('/'));
     if target.exists() {
         let previous = fs::read_to_string(&target)?.trim().to_string();
         if is_oid(&previous) { git(Some(repository), ["merge-base", "--is-ancestor", &previous, oid])?; }
@@ -145,8 +149,8 @@ fn directory_size(path: &Path) -> u64 {
 }
 
 fn serve(mut stream: TcpStream, repository: PathBuf) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(300))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(4 * 60 * 60))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(4 * 60 * 60))).ok();
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0; 65536];
     loop {

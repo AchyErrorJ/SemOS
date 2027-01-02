@@ -11,7 +11,7 @@ use kernel_core::Platform;
 /// x86_64 platform implementation
 pub struct X86Platform;
 
-const HEAP_SIZE: usize = 1024 * 1024 * 1024;
+const HEAP_SIZE: usize = 1536 * 1024 * 1024;
 #[repr(C, align(16))]
 struct HeapArena([u8; HEAP_SIZE]);
 static mut HEAP_ARENA: HeapArena = HeapArena([0u8; HEAP_SIZE]);

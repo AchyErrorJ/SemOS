@@ -44,9 +44,11 @@ fi
 if [ "${FRESH:-0}" = 1 ]; then
   rm -rf "$REPO"
 fi
+RESUME_EXTRA=()
+if [ "${REUSE_ROOT:-0}" = 1 ]; then RESUME_EXTRA+=(--reuse-root); fi
 "$SEMOS_BUILD" make-kernel-image-resume \
   --plan "$PLAN" --mirror "$REPO" --generated /tmp/semos-kernel-image-host-plan/src/out \
-  --output "$CHECKPOINT" || exit 1
+  --output "$CHECKPOINT" "${RESUME_EXTRA[@]}" || exit 1
 SOURCE_HASH=$(sha256sum "$SOURCE" | cut -c1-16)
 RUNTIME_HASH=$(sha256sum "$RUNTIME" | cut -c1-16)
 CHECKPOINT_HASH=$(sha256sum "$CHECKPOINT" | cut -c1-16)
@@ -121,7 +123,7 @@ wait_for 'sem-sh\$' 180 || fail 'shell did not start'
 wait_for 'inputs verified; starting 79-crate build' 1800 || fail 'source or assembly runtime import failed'
 wait_for '(^|sem-sh\$ )KERNEL_IMAGE_BUILD_PASS' 28800 || fail 'on-box 79-crate build failed'
 wait_for '(^|sem-sh\$ )KERNEL_IMAGE_LINK_PASS' 3600 || fail 'on-box kernel link failed'
-wait_for 'script complete' 1200 || fail 'kernel image export did not complete'
+wait_for 'script complete' 14500 || fail 'kernel image export did not complete'
 
 kill "$QPID" 2>/dev/null || true
 wait "$QPID" 2>/dev/null || true
@@ -132,6 +134,9 @@ CATPID=
 
 git --git-dir="$REPO" cat-file -e master:semantic-os-x86_64-onbox || fail 'exported kernel is absent from SemOS Git'
 git --git-dir="$REPO" archive master | tar -x -C "$ONBOX_DIR" || fail 'could not extract exported kernel'
+if [ -n "${SEMOS_BUILD_TAG:-}" ]; then
+  strings "$ONBOX_ELF" | grep -F "$SEMOS_BUILD_TAG" >/dev/null || fail 'exported kernel has a stale build tag'
+fi
 git --git-dir="$REPO" fsck --no-dangling || fail 'SemOS Git mirror failed fsck'
 sha256sum "$SOURCE" "$RUNTIME" "$ONBOX_ELF"
 (cd "$ROOT/x86_64-runner" && cargo run --release -- "$ONBOX_ELF") || fail 'could not package on-box kernel'

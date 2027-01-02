@@ -10,13 +10,17 @@ GIT_DIRTY="$(git status --porcelain | wc -l)"
 if [ "$GIT_DIRTY" -ne 0 ]; then GIT_DIRTY="-dirty"; else GIT_DIRTY=""; fi
 export SEMOS_BUILD_TAG="${SEMOS_BUILD_TAG:-host-${GIT_HASH}${GIT_DIRTY}}"
 export SEMOS_BUILD_DATE="${SEMOS_BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+export SEMOS_RUSTC_VERSION="${SEMOS_RUSTC_VERSION:-$(rustc --version)}"
+export SEMOS_NETLOG_TARGET="${SEMOS_NETLOG_TARGET:-192.168.1.135:9000}"
 echo "Kernel image build tag: ${SEMOS_BUILD_TAG}"
 echo "Kernel image build date: ${SEMOS_BUILD_DATE}"
+(cd user-programs/sem-sh && cargo build --release)
+(cd user-programs/sem-git && cargo build --release)
 WORK=/tmp/semos-kernel-image-host-plan
 SYSROOT="$ROOT/user-programs/rustc-host/sysroot-test/target/x86_64-unknown-none/release/deps"
 OUT=/tmp/semos-kernel-image-host
 
-"$SEMOS_BUILD" make-kernel-image-plan --skip-cargo
+"$SEMOS_BUILD" make-kernel-image-plan
 rm -rf "$WORK"
 mkdir -p "$WORK/src"
 tar -xf out/semos-kernel-image-source.tar -C "$WORK/src"

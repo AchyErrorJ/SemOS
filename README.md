@@ -106,7 +106,24 @@ it, a human approves it, the system gains a feature:
 The approval gate is the point: `SYS_VOUCH`/`SYS_VOUCH_SESSION` are reachable
 **only from the interactive console** — the agent cannot elevate its own code.
 
-## What runs today (2026-09-01)
+## Verified self-rebuild milestone (2027-01-02)
+
+The P15 Gen 2 has booted an **on-SemOS-built kernel with the on-box compiler
+included**, and its A/B trial reports **HEALTHY**:
+
+- `ONBOX-NVME-A65` compiled and linked on SemOS from the 79-crate kernel plan,
+  then booted through UEFI and passed the P15 health gate.
+- The image includes `semos-rustc` and `semos-kernel-link`, multi-controller
+  NVMe persistence, DHCP, and UDP netlog streaming to the development host.
+- Exported ELF: `110,217,958` bytes, SHA-256
+  `4bf0d96846a3223fa9336257a49506f8b7be91eed9d160e821f44de68f177e43`.
+  `NVME-A62` remains the known-good fallback.
+- The build still consumes 15 staged host-assembled architecture objects, so
+  this is a working on-box kernel build, **not yet a fully independent
+  toolchain**. Native assembly, reproducible rebuilds, and an agent-dogfooded
+  kernel fix are the remaining self-dev milestones.
+
+## What runs today (verified through 2027-01-02)
 
 > **On metal:** SemOS boots on real hardware (ThinkPad T540p/W540) — not
 > just QEMU. On-device `rustc` compiled and ran a program on bare metal (DEMO 80);
@@ -154,9 +171,10 @@ The approval gate is the point: `SYS_VOUCH`/`SYS_VOUCH_SESSION` are reachable
   `no_std`) builds for the SemOS target and runs in Ring 3. On bare metal it has
   taken a `hello.rs` through the entire pipeline to a working ELF, reading the
   sysroot `*.rlib`s from a disk-staged blob via `SYS_SYSROOT_READ`.
-- Precisely scoped: SemOS compiles its own **programs** on-device; the kernel
-  itself is still host-built. Closing that last gap is the Phase-22 self-rebuild
-  capstone on the roadmap.
+- Precisely scoped: SemOS compiles its own **programs and kernel** on-device.
+  `ONBOX-NVME-A65` proves the full compile/link/boot path on the P15; replacing
+  the staged host-assembled objects and proving repeatable agent-driven rebuilds
+  remains open work.
 - `semos-std`: `#[global_allocator]`, `io::{Read,Write,Seek}`, `fs::{File,rename}`, `env`, `sync::{Mutex,Once}`, `thread::spawn + JoinHandle<T>`, `process::Command`, `net::TcpStream`, `time::{Instant,Duration}`, `path::{Path,PathBuf}`
 - See [`docs/SELF_HOSTING_PLAN.md`](docs/SELF_HOSTING_PLAN.md) for the rustc-on-metal roadmap.
 
@@ -177,8 +195,9 @@ Two-machine bring-up:
   cheap, coreboot-friendly, removable Wi-Fi card. **Boots on real metal today**;
   validated the kernel + iwlwifi (7260) join + USB enumeration + AHCI + on-device
   rustc + native iGPU modeset timing.
-- **Stage 2: ThinkPad P1 Gen 6** — i7 Raptor Lake hybrid, Intel Iris Xe iGPU,
-  NVIDIA RTX dGPU. Where GPU compute (M18 dGPU / local inference) begins.
+- **Stage 2: ThinkPad P15 Gen 2** — Intel integrated graphics plus NVIDIA RTX
+  A2000. Hosts the verified on-box kernel build, NVMe persistence, A/B trial,
+  and future GPU compute (M18 dGPU / local inference) work.
 
 ### Dev/boot workflow (no more disk flashing)
 

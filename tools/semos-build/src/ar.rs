@@ -21,33 +21,43 @@ pub fn read(path: &Path) -> io::Result<Archive> {
     }
 
     let mut members = Vec::new();
+    let mut string_table = Vec::new();
     let mut offset = 8;
     while offset + HEADER_SIZE <= data.len() {
         let header = &data[offset..offset + HEADER_SIZE];
-        let mut name = String::from_utf8_lossy(&header[..16]).trim_end().to_string();
-        if name.starts_with("#1/") {
+        let raw_name = String::from_utf8_lossy(&header[..16]).trim_end().to_string();
+        if raw_name.starts_with("#1/") {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "BSD extended-name archives are not supported",
             ));
         }
-        if name.ends_with('/') {
-            name.pop();
-        }
         let size = parse_decimal(header[48..58].trim_ascii())?;
         let content_offset = offset + HEADER_SIZE;
-        let content_size = if name == "/" || name == "__.SYMDEF" {
-            usize::try_from(size).map_err(|_| invalid_archive())?
-        } else {
-            usize::try_from(size).map_err(|_| invalid_archive())?
-        };
+        let content_size = usize::try_from(size).map_err(|_| invalid_archive())?;
         if content_offset.checked_add(content_size).map(|end| end > data.len()) != Some(false) {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated archive member",
             ));
         }
-        if name != "/" && name != "__.SYMDEF" {
+        if raw_name == "//" {
+            string_table.extend_from_slice(&data[content_offset..content_offset + content_size]);
+        } else if raw_name != "/" && raw_name != "/SYM64/" && raw_name != "__.SYMDEF" {
+            let name = if raw_name.starts_with('/')
+                && raw_name[1..].bytes().all(|byte| byte.is_ascii_digit())
+            {
+                let table_offset = raw_name[1..].parse::<usize>().map_err(|_| invalid_archive())?;
+                let entry = string_table.get(table_offset..).ok_or_else(invalid_archive)?;
+                let end = entry.iter().position(|byte| *byte == b'\n').unwrap_or(entry.len());
+                let mut entry = &entry[..end];
+                if entry.last() == Some(&b'/') {
+                    entry = &entry[..entry.len() - 1];
+                }
+                String::from_utf8(entry.to_vec()).map_err(|_| invalid_archive())?
+            } else {
+                raw_name.strip_suffix('/').unwrap_or(&raw_name).to_string()
+            };
             members.push((name, content_offset as u64, content_size));
         }
         let aligned = content_size + content_size % 2;
